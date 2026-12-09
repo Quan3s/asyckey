@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Admin · Async Key System</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #07080d;
+    --panel: #11131c;
+    --panel2: #151827;
+    --line: #262a3d;
+    --text: #eef0f7;
+    --muted: #8b90a6;
+    --accent: #6c7bff;
+    --accent2: #b45cff;
+    --green: #3ddc97;
+    --red: #ff5f6d;
+    --amber: #ffb648;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(circle at 12% -10%, rgba(108,123,255,.18), transparent 38%),
+      radial-gradient(circle at 95% 8%, rgba(180,92,255,.14), transparent 40%),
+      var(--bg);
+    padding-bottom: 60px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 18px clamp(18px, 4vw, 42px);
+    border-bottom: 1px solid var(--line);
+    background: rgba(7,8,13,.6);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; letter-spacing: -.01em; }
+  .brand .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    box-shadow: 0 0 14px rgba(108,123,255,.8);
+  }
+  .brand small {
+    font-size: 10px; letter-spacing: .16em; text-transform: uppercase;
+    color: var(--muted); font-weight: 700; border: 1px solid var(--line);
+    padding: 3px 7px; border-radius: 999px; margin-left: 2px;
+  }
+  main { width: min(1180px, 100%); margin: 0 auto; padding: clamp(18px, 4vw, 40px); }
+  .card {
+    background: linear-gradient(180deg, rgba(22,25,39,.9), rgba(17,19,28,.96));
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 24px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.03);
+  }
+  .login { width: min(440px, 100%); margin: 10vh auto 0; }
+  .login h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -.02em; }
+  .login p { margin: 0 0 20px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  h2 { margin: 0 0 16px; font-size: 16px; letter-spacing: -.01em; }
+  label { display: block; font-size: 12px; font-weight: 700; color: var(--muted); margin: 16px 0 7px; letter-spacing: .02em; }
+  label:first-of-type { margin-top: 0; }
+  .hint { font-weight: 500; color: #626880; }
+  input, select, textarea {
+    width: 100%;
+    background: #0b0d15;
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 11px;
+    padding: 12px 14px;
+    font: inherit;
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  textarea { resize: vertical; min-height: 96px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.55; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(108,123,255,.15); }
+  input::placeholder, textarea::placeholder { color: #565b72; }
+  select { appearance: none; cursor: pointer; }
+  button {
+    border: 0; border-radius: 11px; padding: 12px 16px;
+    font: inherit; font-weight: 700; font-size: 13.5px; color: #fff; cursor: pointer;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    box-shadow: 0 10px 24px rgba(108,123,255,.24);
+    transition: filter .15s, transform .12s;
+    white-space: nowrap;
+  }
+  button:hover { filter: brightness(1.1); }
+  button:active { transform: translateY(1px); }
+  .ghost {
+    background: transparent; border: 1px solid var(--line); color: var(--muted);
+    box-shadow: none; font-weight: 600;
+  }
+  .ghost:hover { color: var(--text); border-color: #3a3f5a; }
+  .danger { background: rgba(255,95,109,.12); border: 1px solid rgba(255,95,109,.35); color: #ff8b95; box-shadow: none; }
+  .danger:hover { background: rgba(255,95,109,.2); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row > input[type="number"] { width: 110px; }
+  .row > select { width: 110px; }
+  .check { display: inline-flex; align-items: center; gap: 7px; margin: 0; font-size: 12.5px; color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; }
+  .check input { width: auto; accent-color: var(--accent); }
+  .error { color: var(--red); font-size: 13px; min-height: 18px; margin-top: 12px; }
+  .hidden { display: none !important; }
+  #loginForm button { width: 100%; margin-top: 16px; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+  .stat {
+    background: linear-gradient(180deg, rgba(22,25,39,.9), rgba(17,19,28,.9));
+    border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px;
+  }
+  .stat .n { font-size: 26px; font-weight: 800; letter-spacing: -.03em; }
+  .stat .l { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); font-weight: 700; margin-top: 2px; }
+  .stat.active .n { color: var(--green); }
+  .stat.expired .n { color: var(--amber); }
+  .stat.revoked .n { color: var(--red); }
+
+  .grid { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 20px; align-items: start; }
+  .listHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .listHead h2 { margin: 0; }
+  .tableWrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left; font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
+    color: var(--muted); font-weight: 700; padding: 11px 12px;
+    background: #0d0f18; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  td { padding: 11px 12px; border-bottom: 1px solid rgba(38,42,61,.6); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: rgba(108,123,255,.04); }
+  .keycell { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; color: #c7cdf0; white-space: nowrap; }
+  .scriptcell { color: var(--muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }
+  .pill {
+    display: inline-block; padding: 3px 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase;
+  }
+  .pill.active { color: var(--green); background: rgba(61,220,151,.1); border: 1px solid rgba(61,220,151,.3); }
+  .pill.expired { color: var(--amber); background: rgba(255,182,72,.1); border: 1px solid rgba(255,182,72,.3); }
+  .pill.revoked { color: var(--red); background: rgba(255,95,109,.1); border: 1px solid rgba(255,95,109,.3); }
+  .expiry { color: var(--muted); white-space: nowrap; }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  .actions button { padding: 6px 9px; font-size: 11px; border-radius: 8px; }
+  .empty { padding: 28px; text-align: center; color: var(--muted); font-size: 13px; }
+  .created { margin-top: 16px; border: 1px solid rgba(61,220,151,.35); background: rgba(61,220,151,.06); border-radius: 11px; padding: 12px; }
+  .created .lbl { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--green); font-weight: 800; margin-bottom: 7px; }
+  .created-key { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .created-key code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: #d8f7e9; word-break: break-all; flex: 1; }
+  .storageLine { margin-top: 14px; font-size: 11.5px; color: var(--muted); }
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 16px; padding: 24px; width: min(560px, calc(100vw - 32px));
+    box-shadow: 0 30px 90px rgba(0,0,0,.7);
+  }
+  dialog::backdrop { background: rgba(3,4,8,.7); backdrop-filter: blur(4px); }
+  dialog h2 { margin: 0 0 4px; }
+  .keyline { display: block; color: #aab2ff; font-size: 11.5px; margin-bottom: 14px; word-break: break-all; }
+  .row.end { justify-content: flex-end; margin-top: 20px; }
+  .toast {
+    position: fixed; left: 50%; bottom: 26px; transform: translate(-50%, 20px);
+    background: #1b1f30; border: 1px solid var(--line); color: var(--text);
+    padding: 11px 16px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; z-index: 50;
+    box-shadow: 0 16px 40px rgba(0,0,0,.5);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="dot"></span> Async Key System <small>admin</small></div>
+  <button id="logoutBtn" class="ghost hidden" type="button">Đăng xuất</button>
+</header>
+
+<main>
+  <section id="loginView" class="card login">
+    <h1>Đăng nhập quản trị</h1>
+    <p>Nhập mật khẩu admin để tạo và quản lý key. Mật khẩu mặc định là <code>11082012</code> (đổi bằng biến môi trường <code>ADMIN_PASSWORD</code>).</p>
+    <form id="loginForm">
+      <label for="password">Mật khẩu admin</label>
+      <input id="password" type="password" placeholder="••••••••" autocomplete="current-password">
+      <button type="submit">Đăng nhập</button>
+    </form>
+    <div id="loginError" class="error"></div>
+  </section>
+
+  <section id="dashView" class="hidden">
+    <div class="stats" id="stats"></div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Tạo key mới</h2>
+        <form id="createForm">
+          <label>Thời hạn</label>
+          <div class="row">
+            <input id="duration" type="number" min="1" value="1">
+            <select id="unit">
+              <option value="60">phút</option>
+              <option value="3600" selected>giờ</option>
+              <option value="86400">ngày</option>
+            </select>
+            <label class="check"><input id="infinite" type="checkbox"> Vĩnh viễn (-1)</label>
+          </div>
+
+          <label for="note">Ghi chú</label>
+          <input id="note" placeholder="VD: khách A - gói tháng" maxlength="200">
+
+          <label for="script">Script gán vào key <span class="hint">(dán loadstring hoặc URL)</span></label>
+          <textarea id="script" rows="5" placeholder='loadstring(game:HttpGet("https://doitenroi.win/paste/ithquu/raw"))()'></textarea>
+
+          <div style="margin-top:16px">
+            <button type="submit" style="width:100%">Tạo key</button>
+          </div>
+        </form>
+
+        <div id="created" class="created hidden">
+          <div class="lbl">Đã tạo key</div>
+          <div class="created-key">
+            <code id="createdKey"></code>
+            <button type="button" class="ghost" id="copyCreated">Copy</button>
+          </div>
+        </div>
+        <div class="storageLine" id="storageLine"></div>
+      </div>
+
+      <div class="card">
+        <div class="listHead">
+          <h2>Danh sách key</h2>
+          <button type="button" class="ghost" id="refreshBtn">Làm mới</button>
+        </div>
+        <div id="tableWrap" class="tableWrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Key</th>
+                <th>Trạng thái</th>
+                <th>Hết hạn</th>
+                <th>Script</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="keysBody"></tbody>
+          </table>
+        </div>
+        <div id="empty" class="empty hidden">Chưa có key nào. Tạo key đầu tiên bên trái.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="editDialog">
+  <form id="editForm">
+    <h2>Sửa key</h2>
+    <code id="editKey" class="keyline"></code>
+
+    <label for="editScript">Script</label>
+    <textarea id="editScript" rows="6"></textarea>
+
+    <label>Gia hạn từ bây giờ <span class="hint">(để trống = giữ nguyên hạn cũ)</span></label>
+    <div class="row">
+      <input id="editDuration" type="number" min="1" placeholder="1">
+      <select id="editUnit">
+        <option value="60">phút</option>
+        <option value="3600" selected>giờ</option>
+        <option value="86400">ngày</option>
+      </select>
+      <label class="check"><input id="editInfinite" type="checkbox"> Vĩnh viễn</label>
+    </div>
+
+    <div class="row end">
+      <button type="button" class="ghost" id="editCancel">Hủy</button>
+      <button type="submit">Lưu</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast"></div>
+
+<script>
+  const $ = (sel) => document.querySelector(sel);
+  let token = sessionStorage.getItem("aks_token") || "";
+  let keys = [];
+  let editingKey = null;
+
+  async function api(path, options = {}) {
+    const { method = "GET", body, auth = true } = options;
+    const headers = {};
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (auth && token) headers["X-Admin-Token"] = token;
+    const res = await fetch(path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok) {
+      const err = new Error(data.error || ("Lỗi " + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function toast(message) {
+    const el = $("#toast");
+    el.textContent = message;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Đã copy key ✓");
+    } catch (e) {
+      const area = document.createElement("textarea");
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+      toast("Đã copy key ✓");
+    }
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return "Vĩnh viễn";
+    return new Date(ts * 1000).toLocaleString("vi-VN");
+  }
+
+  function escapeHtml(text) {
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // ---- login ----------------------------------------------------------
+  $("#loginForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    $("#loginError").textContent = "";
+    try {
+      const data = await api("/api/admin/login", {
+        method: "POST",
+        auth: false,
+        body: { password: $("#password").value },
+      });
+      token = data.token;
+      sessionStorage.setItem("aks_token", token);
+      showDashboard();
+    } catch (err) {
+      $("#loginError").textContent = err.message;
+    }
+  });
+
+  function showLogin() {
+    $("#loginView").classList.remove("hidden");
+    $("#dashView").classList.add("hidden");
+    $("#logoutBtn").classList.add("hidden");
+  }
+
+  async function showDashboard() {
+    $("#loginView").classList.add("hidden");
+    $("#dashView").classList.remove("hidden");
+    $("#logoutBtn").classList.remove("hidden");
+    loadStorageInfo();
+    await loadKeys();
+  }
+
+  $("#logoutBtn").addEventListener("click", async () => {
+    try { await api("/api/admin/logout", { method: "POST" }); } catch (e) { /* ignore */ }
+    token = "";
+    sessionStorage.removeItem("aks_token");
+    keys = [];
+    showLogin();
+  });
+
+  // ---- storage info ---------------------------------------------------
+  async function loadStorageInfo() {
+    try {
+      const res = await fetch("/api/health");
+      const data = await res.json();
+      $("#storageLine").textContent = data.storage === "gist"
+        ? "Lưu trữ: GitHub Gist ✓"
+        : "Lưu trữ: file local (cấu hình GITHUB_TOKEN + GIST_ID để dùng Gist)";
+    } catch (e) { /* ignore */ }
+  }
+
+  // ---- create ---------------------------------------------------------
+  function durationSeconds() {
+    if ($("#infinite").checked) return -1;
+    const value = Math.max(1, Number($("#duration").value) || 1);
+    return Math.round(value * Number($("#unit").value));
+  }
+
+  $("#infinite").addEventListener("change", () => {
+    $("#duration").disabled = $("#infinite").checked;
+    $("#unit").disabled = $("#infinite").checked;
+  });
+
+  $("#createForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      const data = await api("/api/admin/keys", {
+        method: "POST",
+        body: {
+          duration: durationSeconds(),
+          note: $("#note").value,
+          script: $("#script").value,
+        },
+      });
+      $("#createdKey").textContent = data.entry.key;
+      $("#created").classList.remove("hidden");
+      $("#note").value = "";
+      $("#script").value = "";
+      toast("Đã tạo key mới");
+      await loadKeys();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#copyCreated").addEventListener("click", () => copyText($("#createdKey").textContent));
+
+  // ---- list -----------------------------------------------------------
+  async function loadKeys() {
+    try {
+      const data = await api("/api/admin/keys");
+      keys = data.keys || [];
+      render();
+    } catch (err) {
+      if (err.status === 401) {
+        token = "";
+        sessionStorage.removeItem("aks_token");
+        showLogin();
+        $("#loginError").textContent = "Phiên đăng nhập đã hết hạn, đăng nhập lại.";
+      } else {
+        toast(err.message);
+      }
+    }
+  }
+
+  function render() {
+    const statusLabel = { active: "Hoạt động", expired: "Hết hạn", revoked: "Thu hồi" };
+    const counts = { active: 0, expired: 0, revoked: 0 };
+    keys.forEach((item) => { counts[item.status] = (counts[item.status] || 0) + 1; });
+    $("#stats").innerHTML = [
+      ["Tổng key", keys.length, ""],
+      ["Hoạt động", counts.active, "active"],
+      ["Hết hạn", counts.expired, "expired"],
+      ["Thu hồi", counts.revoked, "revoked"],
+    ].map(([label, value, cls]) =>
+      '<div class="stat ' + cls + '"><div class="n">' + value + '</div><div class="l">' + label + '</div></div>'
+    ).join("");
+
+    const body = $("#keysBody");
+    if (!keys.length) {
+      body.innerHTML = "";
+      $("#tableWrap").classList.add("hidden");
+      $("#empty").classList.remove("hidden");
+      return;
+    }
+    $("#tableWrap").classList.remove("hidden");
+    $("#empty").classList.add("hidden");
+    body.innerHTML = keys.map((item) => {
+      const script = (item.script || "").split("\n")[0];
+      const revoked = item.revoked;
+      return '<tr>' +
+        '<td><div class="keycell">' + escapeHtml(item.key) + '</div></td>' +
+        '<td><span class="pill ' + item.status + '">' + (statusLabel[item.status] || item.status) + '</span></td>' +
+        '<td class="expiry">' + fmtDate(item.expires_at) + '</td>' +
+        '<td><div class="scriptcell" title="' + escapeHtml(script) + '">' + escapeHtml(script || "—") + '</div></td>' +
+        '<td><div class="actions">' +
+          '<button type="button" class="ghost" data-action="copy" data-key="' + escapeHtml(item.key) + '">Copy</button>' +
+          '<button type="button" class="ghost" data-action="edit" data-key="' + escapeHtml(item.key) + '">Sửa</button>' +
+          '<button type="button" class="' + (revoked ? "ghost" : "danger") + '" data-action="revoke" data-key="' + escapeHtml(item.key) + '">' + (revoked ? "Mở" : "Thu hồi") + '</button>' +
+          '<button type="button" class="danger" data-action="delete" data-key="' + escapeHtml(item.key) + '">Xóa</button>' +
+        '</div></td>' +
+      '</tr>';
+    }).join("");
+  }
+
+  $("#refreshBtn").addEventListener("click", loadKeys);
+
+  $("#keysBody").addEventListener("click", async (event) => {
+    const btn = event.target.closest("button[data-action]");
+    if (!btn) return;
+    const key = btn.dataset.key;
+    const action = btn.dataset.action;
+    const item = keys.find((entry) => entry.key === key);
+    if (!item) return;
+
+    if (action === "copy") {
+      return copyText(key);
+    }
+    if (action === "edit") {
+      return openEdit(item);
+    }
+    if (action === "revoke") {
+      try {
+        await api("/api/admin/keys/update", {
+          method: "POST",
+          body: { key, revoked: !item.revoked },
+        });
+        toast(item.revoked ? "Đã mở khóa key" : "Đã thu hồi key");
+        await loadKeys();
+      } catch (err) { toast(err.message); }
+      return;
+    }
+    if (action === "delete") {
+      if (!confirm("Xóa vĩnh viễn key này?")) return;
+      try {
+        await api("/api/admin/keys/delete", { method: "POST", body: { key } });
+        toast("Đã xóa key");
+        await loadKeys();
+      } catch (err) { toast(err.message); }
+    }
+  });
+
+  // ---- edit dialog ----------------------------------------------------
+  function openEdit(item) {
+    editingKey = item.key;
+    $("#editKey").textContent = item.key;
+    $("#editScript").value = item.script || "";
+    $("#editDuration").value = "";
+    $("#editInfinite").checked = false;
+    $("#editDuration").disabled = false;
+    $("#editUnit").disabled = false;
+    $("#editDialog").showModal();
+  }
+
+  $("#editCancel").addEventListener("click", () => $("#editDialog").close());
+
+  $("#editInfinite").addEventListener("change", () => {
+    $("#editDuration").disabled = $("#editInfinite").checked;
+    $("#editUnit").disabled = $("#editInfinite").checked;
+  });
+
+  $("#editForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = { key: editingKey, script: $("#editScript").value };
+    if ($("#editInfinite").checked) {
+      body.duration = -1;
+    } else if ($("#editDuration").value) {
+      body.duration = Math.round(Number($("#editDuration").value) * Number($("#editUnit").value));
+    }
+    try {
+      await api("/api/admin/keys/update", { method: "POST", body });
+      $("#editDialog").close();
+      toast("Đã lưu thay đổi");
+      await loadKeys();
+    } catch (err) { toast(err.message); }
+  });
+
+  // ---- boot -----------------------------------------------------------
+  if (token) {
+    showDashboard();
+  } else {
+    showLogin();
+  }
+</script>
+</body>
+</html>

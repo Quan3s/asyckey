@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Async Key System</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #07080d;
+    --card: #11131c;
+    --card2: #161927;
+    --line: #262a3d;
+    --text: #eef0f7;
+    --muted: #8b90a6;
+    --accent: #6c7bff;
+    --accent2: #b45cff;
+    --green: #3ddc97;
+    --red: #ff5f6d;
+    --amber: #ffb648;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    overflow-x: hidden;
+  }
+  .bg {
+    position: fixed;
+    inset: -20%;
+    z-index: 0;
+    background:
+      radial-gradient(circle at 25% 20%, rgba(108,123,255,.22), transparent 42%),
+      radial-gradient(circle at 78% 70%, rgba(180,92,255,.18), transparent 45%),
+      radial-gradient(circle at 55% 110%, rgba(61,220,151,.10), transparent 40%);
+    filter: blur(8px);
+    pointer-events: none;
+  }
+  .card {
+    position: relative;
+    z-index: 1;
+    width: min(560px, 100%);
+    background: linear-gradient(180deg, rgba(22,25,39,.92), rgba(17,19,28,.96));
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    padding: 30px;
+    box-shadow: 0 30px 80px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.04);
+    backdrop-filter: blur(14px);
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    letter-spacing: .18em;
+    font-weight: 700;
+    color: #aeb6ff;
+    background: rgba(108,123,255,.12);
+    border: 1px solid rgba(108,123,255,.28);
+    padding: 6px 10px;
+    border-radius: 999px;
+  }
+  .badge::before {
+    content: "";
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+  h1 {
+    margin: 16px 0 6px;
+    font-size: clamp(26px, 5vw, 34px);
+    letter-spacing: -.02em;
+    background: linear-gradient(90deg, #fff, #b9c0ff 60%, #e0b6ff);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .sub { margin: 0 0 22px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  form { display: flex; gap: 10px; }
+  input {
+    flex: 1;
+    min-width: 0;
+    background: #0b0d15;
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font: inherit;
+    font-size: 14px;
+    letter-spacing: .04em;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(108,123,255,.16); }
+  input::placeholder { color: #565b72; letter-spacing: 0; }
+  button {
+    border: 0;
+    border-radius: 12px;
+    padding: 14px 18px;
+    font: inherit;
+    font-weight: 700;
+    font-size: 14px;
+    color: #fff;
+    cursor: pointer;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    box-shadow: 0 10px 26px rgba(108,123,255,.3);
+    transition: transform .12s, filter .15s;
+    white-space: nowrap;
+  }
+  button:hover { filter: brightness(1.1); }
+  button:active { transform: translateY(1px); }
+  .result {
+    margin-top: 16px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 14px;
+    line-height: 1.5;
+    background: #0b0d15;
+    word-break: break-word;
+  }
+  .result.ok { border-color: rgba(61,220,151,.4); background: rgba(61,220,151,.07); }
+  .result.bad { border-color: rgba(255,95,109,.4); background: rgba(255,95,109,.07); }
+  .result .tag { font-weight: 700; }
+  .result.ok .tag { color: var(--green); }
+  .result.bad .tag { color: var(--red); }
+  .result pre {
+    margin: 10px 0 0;
+    max-height: 150px;
+    overflow: auto;
+    font-size: 12px;
+    color: #a9b0cc;
+    background: #070810;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .snippet { margin-top: 26px; border-top: 1px solid var(--line); padding-top: 20px; }
+  .snippet h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 0 0 10px; }
+  .snippet pre {
+    margin: 0 0 10px;
+    background: #070810;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #b9c0e6;
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .ghost {
+    background: transparent;
+    border: 1px solid var(--line);
+    color: var(--muted);
+    box-shadow: none;
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+  .ghost:hover { color: var(--text); border-color: #3a3f5a; }
+  .foot { margin: 24px 0 0; font-size: 13px; text-align: center; }
+  .foot a { color: #aab2ff; text-decoration: none; }
+  .foot a:hover { text-decoration: underline; }
+  .hidden { display: none !important; }
+  @media (max-width: 480px) {
+    .card { padding: 22px; }
+    form { flex-direction: column; }
+  }
+</style>
+</head>
+<body>
+<div class="bg"></div>
+<main class="card">
+  <span class="badge">ROBLOX KEY SYSTEM</span>
+  <h1>Async Key System</h1>
+  <p class="sub">Nhập key để xác minh và tải script được gán cho key đó.</p>
+
+  <form id="checkForm">
+    <input id="keyInput" placeholder="ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY" autocomplete="off" spellcheck="false">
+    <button type="submit">Xác minh</button>
+  </form>
+
+  <div id="result" class="result hidden"></div>
+
+  <section class="snippet">
+    <h2>Load nhanh bằng loadstring</h2>
+    <pre id="oneLiner">loadstring(game:HttpGet("<span class="origin"></span>/api/script?key=YOUR_KEY"))()</pre>
+    <button type="button" class="ghost" data-copy="oneLiner">Copy</button>
+  </section>
+
+  <p class="foot"><a href="/admin">Quản trị admin →</a></p>
+</main>
+<script>
+  const $ = (s) => document.querySelector(s);
+  const origin = location.origin;
+  document.querySelectorAll(".origin").forEach((el) => { el.textContent = origin; });
+
+  function showResult(html, kind) {
+    const box = $("#result");
+    box.className = "result " + (kind || "");
+    box.innerHTML = html;
+    box.classList.remove("hidden");
+  }
+
+  $("#checkForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const key = $("#keyInput").value.trim();
+    if (!key) { showResult('<span class="tag">Thiếu key.</span>', "bad"); return; }
+    try {
+      const res = await fetch("/api/validate?key=" + encodeURIComponent(key));
+      const data = await res.json();
+      if (data.valid) {
+        const expiry = data.expires_at ? new Date(data.expires_at * 1000).toLocaleString("vi-VN") : "Vĩnh viễn";
+        const script = data.script || "-- Chưa có script được gán.";
+        showResult(
+          '<span class="tag">Key hợp lệ ✓</span><br>Hết hạn: ' + expiry +
+          '<pre>' + script.replace(/&/g, "&amp;").replace(/</g, "&lt;") + '</pre>',
+          "ok"
+        );
+      } else {
+        showResult('<span class="tag">Key không hợp lệ ✕</span><br>' + (data.message || "Không xác minh được."), "bad");
+      }
+    } catch (err) {
+      showResult('<span class="tag">Lỗi kết nối</span><br>Không gọi được API.', "bad");
+    }
+  });
+
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const text = document.getElementById(btn.dataset.copy).innerText;
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = btn.textContent;
+        btn.textContent = "Đã copy ✓";
+        setTimeout(() => { btn.textContent = old; }, 1500);
+      } catch (e) { /* ignore */ }
+    });
+  });
+</script>
+</body>
+</html>
