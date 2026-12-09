@@ -153,6 +153,79 @@ test("thời hạn không hợp lệ bị từ chối", async () => {
   assert.equal(status, 400);
 });
 
+test("giới hạn account thật theo tên Roblox", async () => {
+  const token = await login();
+  const created = await request("/api/admin/keys", {
+    method: "POST",
+    token,
+    body: { duration: -1, script: "print('acc')", max_accounts: 1 },
+  });
+  assert.equal(created.status, 200);
+  const key = created.data.entry.key;
+  assert.equal(created.data.entry.max_accounts, 1);
+
+  const missing = await request(`/api/validate?key=${encodeURIComponent(key)}`);
+  assert.equal(missing.data.valid, false);
+  assert.equal(missing.data.reason, "account_required");
+
+  const first = await request(`/api/validate?key=${encodeURIComponent(key)}&account=UserA`);
+  assert.equal(first.data.valid, true);
+
+  const sameAccountDifferentCase = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=usera`,
+  );
+  assert.equal(sameAccountDifferentCase.data.valid, true);
+
+  const second = await request(`/api/validate?key=${encodeURIComponent(key)}&account=UserB`);
+  assert.equal(second.data.valid, false);
+  assert.equal(second.data.reason, "account_limit");
+
+  const list = await request("/api/admin/keys", { token });
+  const entry = list.data.keys.find((item) => item.key === key);
+  assert.deepEqual(entry.accounts, ["UserA"]);
+
+  const reset = await request("/api/admin/keys/update", {
+    method: "POST",
+    token,
+    body: { key, reset_accounts: true },
+  });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(reset.data.entry.accounts, []);
+
+  const retry = await request(`/api/validate?key=${encodeURIComponent(key)}&account=UserB`);
+  assert.equal(retry.data.valid, true);
+});
+
+test("tạo loader Luau từ script gốc", async () => {
+  const token = await login();
+  const original = 'local API_URL = "https://inside.example"\nlocal s = [[abc]]\nprint("hello")\n';
+  const generated = await request("/api/admin/loader", {
+    method: "POST",
+    token,
+    body: { script: original, api_url: "https://keys.example.com/" },
+  });
+  assert.equal(generated.status, 200);
+  const loader = generated.data.loader;
+  assert.match(loader, /^local API_URL = "https:\/\/keys\.example\.com"$/m);
+  assert.match(loader, /^local EMBEDDED_SCRIPT = \[=\[$/m);
+  assert.ok(loader.includes(original));
+  assert.ok(!loader.includes("local EMBEDDED_SCRIPT = nil"));
+  assert.equal((loader.match(/^local API_URL = /gm) || []).length, 2);
+
+  const badUrl = await request("/api/admin/loader", {
+    method: "POST",
+    token,
+    body: { script: "print(1)", api_url: "javascript:alert(1)" },
+  });
+  assert.equal(badUrl.status, 400);
+
+  const unauthenticated = await request("/api/admin/loader", {
+    method: "POST",
+    body: { script: "print(1)", api_url: "https://x.test" },
+  });
+  assert.equal(unauthenticated.status, 401);
+});
+
 test("GistStorage đọc/ghi roundtrip", async () => {
   let fileContent = '{"keys": {}}';
   const fake = http.createServer((req, res) => {

@@ -88,7 +88,7 @@ Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`. Mật 
 
 ## API cho script Roblox
 
-### `GET /api/validate?key=<KEY>` (hoặc `POST /api/validate` JSON `{"key": "..."}`)
+### `GET /api/validate?key=<KEY>&account=<ROBLOX_USERNAME>` (hoặc `POST /api/validate` JSON `{"key": "...", "account": "..."}`)
 
 Key hợp lệ:
 
@@ -98,11 +98,13 @@ Key hợp lệ:
   "status": "active",
   "key": "ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY",
   "script": "loadstring(game:HttpGet(\"https://...\"))()",
-  "expires_at": 1767225600
+  "expires_at": 1767225600,
+  "max_accounts": 1,
+  "accounts_used": 1
 }
 ```
 
-Key sai / hết hạn / bị thu hồi:
+Key sai / hết hạn / bị thu hồi / hết account:
 
 ```json
 { "valid": false, "reason": "expired", "message": "Key đã hết hạn." }
@@ -110,12 +112,15 @@ Key sai / hết hạn / bị thu hồi:
 
 `expires_at` là Unix timestamp; `null` = vĩnh viễn.
 
-### `GET /api/script?key=<KEY>`
+Nếu key được giới hạn account (`max_accounts`), `account` là bắt buộc. Lần xác minh đầu tiên sẽ bind account đó vào key; các account khác bị từ chối (`reason: "account_limit"`) khi key đã đủ số account. Loader tự gửi `game.Players.LocalPlayer.Name`.
+
+### `GET /api/script?key=<KEY>&account=<ROBLOX_USERNAME>`
 
 Trả về **script dạng text** đã gán cho key, dùng trực tiếp với loadstring:
 
 ```lua
-loadstring(game:HttpGet("https://your-domain/api/script?key=ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY"))()
+local account = game:GetService("Players").LocalPlayer.Name
+loadstring(game:HttpGet("https://your-domain/api/script?key=ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY&account=" .. account))()
 ```
 
 Nếu key không hợp lệ, endpoint trả về một đoạn Lua `error(...)` để báo lỗi rõ ràng.
@@ -125,8 +130,10 @@ Nếu key không hợp lệ, endpoint trả về một đoạn Lua `error(...)` 
 Mở `/admin`, đăng nhập bằng mật khẩu admin. Có thể:
 
 - Tạo key với thời hạn (phút/giờ/ngày) hoặc vĩnh viễn (`-1`).
+- Đặt **số account tối đa** dùng key (`-1` = không giới hạn). Account Roblox được bind ở lần xác minh đầu tiên, admin xem được danh sách account và có thể reset.
 - Gán script cho key: dán nguyên script hoặc một dòng `loadstring(...)`. Nếu chỉ dán URL thuần, tool tự bọc thành `loadstring(game:HttpGet("URL"))()`.
 - Xem trạng thái, hạn dùng, sửa script/gia hạn, thu hồi hoặc xóa key.
+- **Load keysystem**: dán script gốc và tạo loader Luau có menu nhập key (drag được, hỗ trợ PC + mobile, có nút Hủy). Loader chỉ chạy script gốc sau khi key hợp lệ, rồi copy/tải file `.lua`.
 
 ## Roblox loader
 

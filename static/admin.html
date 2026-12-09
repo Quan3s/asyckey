@@ -125,6 +125,9 @@
   .stat.revoked .n { color: var(--red); }
 
   .grid { display: grid; grid-template-columns: 380px minmax(0, 1fr); gap: 20px; align-items: start; }
+  .loaderGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+  .accountsLine { font-size: 11.5px; color: var(--muted); margin: -4px 0 14px; word-break: break-word; }
   .listHead { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
   .listHead h2 { margin: 0; }
   .tableWrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
@@ -174,6 +177,7 @@
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
   @media (max-width: 900px) {
     .grid { grid-template-columns: 1fr; }
+    .loaderGrid { grid-template-columns: 1fr; }
     .stats { grid-template-columns: repeat(2, 1fr); }
   }
 </style>
@@ -187,7 +191,6 @@
 <main>
   <section id="loginView" class="card login">
     <h1>Đăng nhập quản trị</h1>
-    <p>Nhập mật khẩu admin để tạo và quản lý key. Mật khẩu mặc định là <code>11082012</code> (đổi bằng biến môi trường <code>ADMIN_PASSWORD</code>).</p>
     <form id="loginForm">
       <label for="password">Mật khẩu admin</label>
       <input id="password" type="password" placeholder="••••••••" autocomplete="current-password">
@@ -212,6 +215,12 @@
               <option value="86400">ngày</option>
             </select>
             <label class="check"><input id="infinite" type="checkbox"> Vĩnh viễn (-1)</label>
+          </div>
+
+          <label>Số account tối đa</label>
+          <div class="row">
+            <input id="maxAccounts" type="number" min="1" value="1">
+            <label class="check"><input id="unlimitedAccounts" type="checkbox"> Không giới hạn</label>
           </div>
 
           <label for="note">Ghi chú</label>
@@ -247,6 +256,7 @@
                 <th>Key</th>
                 <th>Trạng thái</th>
                 <th>Hết hạn</th>
+                <th>Account</th>
                 <th>Script</th>
                 <th></th>
               </tr>
@@ -257,6 +267,35 @@
         <div id="empty" class="empty hidden">Chưa có key nào. Tạo key đầu tiên bên trái.</div>
       </div>
     </div>
+
+    <div class="card" style="margin-top:20px">
+      <div class="listHead">
+        <h2>Load keysystem · tạo loader có menu</h2>
+      </div>
+      <p class="hint" style="margin:0 0 16px">
+        Dán script gốc bạn muốn bảo vệ. Tool sẽ trả về một script Luau có menu nhập key
+        (drag được, chạy được trên PC lẫn mobile), chỉ load script gốc khi key hợp lệ.
+      </p>
+      <div class="loaderGrid">
+        <div>
+          <label for="loaderApi">API URL</label>
+          <input id="loaderApi" placeholder="https://your-app.up.railway.app">
+          <label for="loaderScript">Script gốc</label>
+          <textarea id="loaderScript" rows="9" placeholder='print("hello")'></textarea>
+          <div style="margin-top:14px">
+            <button type="button" id="generateLoader">Tạo loader</button>
+          </div>
+        </div>
+        <div>
+          <label for="loaderOutput">Loader Luau (menu nhập key)</label>
+          <textarea id="loaderOutput" rows="12" readonly class="mono" placeholder="Loader sẽ hiện ở đây..."></textarea>
+          <div class="row" style="margin-top:10px">
+            <button type="button" class="ghost" id="copyLoader">Copy loader</button>
+            <button type="button" class="ghost" id="downloadLoader">Tải .lua</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 </main>
 
@@ -264,6 +303,7 @@
   <form id="editForm">
     <h2>Sửa key</h2>
     <code id="editKey" class="keyline"></code>
+    <div id="editAccounts" class="accountsLine"></div>
 
     <label for="editScript">Script</label>
     <textarea id="editScript" rows="6"></textarea>
@@ -277,6 +317,13 @@
         <option value="86400">ngày</option>
       </select>
       <label class="check"><input id="editInfinite" type="checkbox"> Vĩnh viễn</label>
+    </div>
+
+    <label>Số account tối đa</label>
+    <div class="row">
+      <input id="editMaxAccounts" type="number" min="1" value="1">
+      <label class="check"><input id="editUnlimitedAccounts" type="checkbox"> Không giới hạn</label>
+      <label class="check"><input id="editResetAccounts" type="checkbox"> Reset account đã bind</label>
     </div>
 
     <div class="row end">
@@ -322,10 +369,10 @@
     toast._t = setTimeout(() => el.classList.remove("show"), 2200);
   }
 
-  async function copyText(text) {
+  async function copyText(text, message = "Đã copy ✓") {
     try {
       await navigator.clipboard.writeText(text);
-      toast("Đã copy key ✓");
+      toast(message);
     } catch (e) {
       const area = document.createElement("textarea");
       area.value = text;
@@ -333,7 +380,7 @@
       area.select();
       document.execCommand("copy");
       area.remove();
-      toast("Đã copy key ✓");
+      toast(message);
     }
   }
 
@@ -376,6 +423,7 @@
     $("#loginView").classList.add("hidden");
     $("#dashView").classList.remove("hidden");
     $("#logoutBtn").classList.remove("hidden");
+    if (!$("#loaderApi").value) $("#loaderApi").value = location.origin;
     loadStorageInfo();
     await loadKeys();
   }
@@ -411,6 +459,10 @@
     $("#unit").disabled = $("#infinite").checked;
   });
 
+  $("#unlimitedAccounts").addEventListener("change", () => {
+    $("#maxAccounts").disabled = $("#unlimitedAccounts").checked;
+  });
+
   $("#createForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
@@ -418,6 +470,9 @@
         method: "POST",
         body: {
           duration: durationSeconds(),
+          max_accounts: $("#unlimitedAccounts").checked
+            ? -1
+            : Math.max(1, Number($("#maxAccounts").value) || 1),
           note: $("#note").value,
           script: $("#script").value,
         },
@@ -433,7 +488,7 @@
     }
   });
 
-  $("#copyCreated").addEventListener("click", () => copyText($("#createdKey").textContent));
+  $("#copyCreated").addEventListener("click", () => copyText($("#createdKey").textContent, "Đã copy key ✓"));
 
   // ---- list -----------------------------------------------------------
   async function loadKeys() {
@@ -478,10 +533,15 @@
     body.innerHTML = keys.map((item) => {
       const script = (item.script || "").split("\n")[0];
       const revoked = item.revoked;
+      const accountText = item.max_accounts > 0
+        ? `${item.accounts_used}/${item.max_accounts}`
+        : `${item.accounts_used}/∞`;
+      const accountTitle = (item.accounts || []).join(", ");
       return '<tr>' +
         '<td><div class="keycell">' + escapeHtml(item.key) + '</div></td>' +
         '<td><span class="pill ' + item.status + '">' + (statusLabel[item.status] || item.status) + '</span></td>' +
         '<td class="expiry">' + fmtDate(item.expires_at) + '</td>' +
+        '<td><div class="scriptcell" title="' + escapeHtml(accountTitle) + '">' + accountText + '</div></td>' +
         '<td><div class="scriptcell" title="' + escapeHtml(script) + '">' + escapeHtml(script || "—") + '</div></td>' +
         '<td><div class="actions">' +
           '<button type="button" class="ghost" data-action="copy" data-key="' + escapeHtml(item.key) + '">Copy</button>' +
@@ -504,7 +564,7 @@
     if (!item) return;
 
     if (action === "copy") {
-      return copyText(key);
+      return copyText(key, "Đã copy key ✓");
     }
     if (action === "edit") {
       return openEdit(item);
@@ -539,6 +599,15 @@
     $("#editInfinite").checked = false;
     $("#editDuration").disabled = false;
     $("#editUnit").disabled = false;
+    $("#editMaxAccounts").value = item.max_accounts > 0 ? item.max_accounts : 1;
+    $("#editUnlimitedAccounts").checked = !(item.max_accounts > 0);
+    $("#editMaxAccounts").disabled = $("#editUnlimitedAccounts").checked;
+    $("#editResetAccounts").checked = false;
+    const used = item.accounts_used || 0;
+    const max = item.max_accounts > 0 ? item.max_accounts : "∞";
+    $("#editAccounts").textContent = (item.accounts || []).length
+      ? `Account đã bind (${used}/${max}): ${item.accounts.join(", ")}`
+      : `Chưa có account nào được bind (tối đa ${max}).`;
     $("#editDialog").showModal();
   }
 
@@ -549,6 +618,10 @@
     $("#editUnit").disabled = $("#editInfinite").checked;
   });
 
+  $("#editUnlimitedAccounts").addEventListener("change", () => {
+    $("#editMaxAccounts").disabled = $("#editUnlimitedAccounts").checked;
+  });
+
   $("#editForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const body = { key: editingKey, script: $("#editScript").value };
@@ -557,12 +630,51 @@
     } else if ($("#editDuration").value) {
       body.duration = Math.round(Number($("#editDuration").value) * Number($("#editUnit").value));
     }
+    body.max_accounts = $("#editUnlimitedAccounts").checked
+      ? -1
+      : Math.max(1, Number($("#editMaxAccounts").value) || 1);
+    if ($("#editResetAccounts").checked) body.reset_accounts = true;
     try {
       await api("/api/admin/keys/update", { method: "POST", body });
       $("#editDialog").close();
       toast("Đã lưu thay đổi");
       await loadKeys();
     } catch (err) { toast(err.message); }
+  });
+
+  // ---- loader generator ----------------------------------------------
+  $("#generateLoader").addEventListener("click", async () => {
+    if (!$("#loaderScript").value.trim()) {
+      toast("Nhập script gốc trước");
+      return;
+    }
+    try {
+      const data = await api("/api/admin/loader", {
+        method: "POST",
+        body: {
+          script: $("#loaderScript").value,
+          api_url: $("#loaderApi").value,
+        },
+      });
+      $("#loaderOutput").value = data.loader;
+      toast("Đã tạo loader");
+    } catch (err) { toast(err.message); }
+  });
+
+  $("#copyLoader").addEventListener("click", () => {
+    if (!$("#loaderOutput").value) { toast("Chưa có loader"); return; }
+    copyText($("#loaderOutput").value, "Đã copy loader ✓");
+  });
+
+  $("#downloadLoader").addEventListener("click", () => {
+    const content = $("#loaderOutput").value;
+    if (!content) { toast("Chưa có loader"); return; }
+    const blob = new Blob([content], { type: "text/x-lua" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = "loader.lua";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   });
 
   // ---- boot -----------------------------------------------------------

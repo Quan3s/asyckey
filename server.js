@@ -235,6 +235,7 @@ function entryStatus(entry) {
 }
 
 function publicEntry(key, entry) {
+  const accounts = Array.isArray(entry.accounts) ? entry.accounts : [];
   return {
     key,
     status: entryStatus(entry),
@@ -244,7 +245,22 @@ function publicEntry(key, entry) {
     note: entry.note || "",
     script: entry.script || "",
     revoked: Boolean(entry.revoked),
+    max_accounts: entryMaxAccounts(entry),
+    accounts,
+    accounts_used: accounts.length,
   };
+}
+
+function entryMaxAccounts(entry) {
+  const value = Number(entry.max_accounts);
+  return Number.isInteger(value) && value > 0 ? value : -1;
+}
+
+function toBool(value) {
+  if (typeof value === "string") {
+    return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+  }
+  return Boolean(value);
 }
 
 async function listKeys() {
@@ -259,7 +275,7 @@ async function listKeys() {
   return items;
 }
 
-async function createKey(duration, script, note) {
+async function createKey(duration, script, note, maxAccounts = -1) {
   return withDataLock(async () => {
     const target = getStore();
     const data = await target.load();
@@ -273,11 +289,24 @@ async function createKey(duration, script, note) {
       script,
       note,
       revoked: false,
+      max_accounts: maxAccounts,
+      accounts: [],
     };
     data.keys[key] = entry;
     await target.save(data);
     return publicEntry(key, entry);
   });
+}
+
+function parseMaxAccounts(payload) {
+  if (!("max_accounts" in payload) || payload.max_accounts === null || payload.max_accounts === "") {
+    return -1;
+  }
+  const value = Number(payload.max_accounts);
+  if (!Number.isInteger(value) || (value !== -1 && value < 1)) {
+    throw new ApiError(400, "max_accounts phải là -1 (không giới hạn) hoặc số nguyên >= 1.");
+  }
+  return value;
 }
 
 function parseDuration(payload) {
@@ -309,10 +338,13 @@ async function updateKey(payload) {
       entry.note = String(payload.note || "").trim().slice(0, 200);
     }
     if ("revoked" in payload) {
-      const raw = payload.revoked;
-      entry.revoked = typeof raw === "string"
-        ? ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase())
-        : Boolean(raw);
+      entry.revoked = toBool(payload.revoked);
+    }
+    if ("max_accounts" in payload) {
+      entry.max_accounts = parseMaxAccounts(payload);
+    }
+    if ("reset_accounts" in payload && toBool(payload.reset_accounts)) {
+      entry.accounts = [];
     }
     if (payload.duration !== undefined && payload.duration !== null) {
       const duration = parseDuration(payload);
@@ -349,28 +381,92 @@ async function deleteKey(value) {
   });
 }
 
-async function validateKey(rawKey) {
+async function validateKey(rawKey, accountName) {
   const key = normalizeKey(rawKey);
   if (!key) return { valid: false, reason: "missing", message: "Thiếu key." };
-  const data = await getStore().load();
-  const entry = (data.keys || {})[key];
-  if (!entry || typeof entry !== "object") {
-    return { valid: false, reason: "invalid", message: "Key không tồn tại." };
-  }
-  const status = entryStatus(entry);
-  if (status === "revoked") {
-    return { valid: false, reason: "revoked", message: "Key đã bị thu hồi." };
-  }
-  if (status === "expired") {
-    return { valid: false, reason: "expired", message: "Key đã hết hạn." };
-  }
-  return {
-    valid: true,
-    status: "active",
-    key,
-    script: entry.script || "",
-    expires_at: entry.expires_at ?? null,
-  };
+  return withDataLock(async () => {
+    const target = getStore();
+    const data = await target.load();
+    const entry = (data.keys || {})[key];
+    if (!entry || typeof entry !== "object") {
+      return { valid: false, reason: "invalid", message: "Key không tồn tại." };
+    }
+    const status = entryStatus(entry);
+    if (status === "revoked") {
+      return { valid: false, reason: "revoked", message: "Key đã bị thu hồi." };
+    }
+    if (status === "expired") {
+      return { valid: false, reason: "expired", message: "Key đã hết hạn." };
+    }
+
+    const maxAccounts = entryMaxAccounts(entry);
+    if (!Array.isArray(entry.accounts)) entry.accounts = [];
+
+    if (maxAccounts > 0) {
+      const account = String(accountName || "").trim();
+      if (!account) {
+        return {
+          valid: false,
+          reason: "account_required",
+          message: "Cần gửi tên account Roblox (account).",
+        };
+      }
+      const alreadyBound = entry.accounts.some(
+        (item) => String(item).toLowerCase() === account.toLowerCase(),
+      );
+      if (!alreadyBound) {
+        if (entry.accounts.length >= maxAccounts) {
+          return {
+            valid: false,
+            reason: "account_limit",
+            message: `Key đã đủ ${maxAccounts} account.`,
+          };
+        }
+        entry.accounts.push(account);
+        entry.updated_at = nowTs();
+        await target.save(data);
+      }
+    }
+
+    return {
+      valid: true,
+      status: "active",
+      key,
+      script: entry.script || "",
+      expires_at: entry.expires_at ?? null,
+      max_accounts: maxAccounts,
+      accounts_used: entry.accounts.length,
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Loader generator
+// ---------------------------------------------------------------------------
+
+function luaString(value) {
+  return JSON.stringify(String(value));
+}
+
+function luaLongString(value) {
+  const text = String(value);
+  let level = 0;
+  while (text.includes(`]${"=".repeat(level)}]`)) level += 1;
+  const equals = "=".repeat(level);
+  return `[${equals}[\n${text}]${equals}]`;
+}
+
+async function buildLoader(script, apiUrl) {
+  const template = await fsp.readFile(path.join(BASE_DIR, "keysystem.lua"), "utf8");
+  let loader = template.replace(
+    /^local API_URL = .*$/m,
+    () => `local API_URL = ${luaString(apiUrl)}`,
+  );
+  loader = loader.replace(
+    /^local EMBEDDED_SCRIPT = .*$/m,
+    () => `local EMBEDDED_SCRIPT = ${luaLongString(script)}`,
+  );
+  return loader;
 }
 
 // ---------------------------------------------------------------------------
@@ -508,8 +604,8 @@ async function serveStatic(res, name) {
   sendRaw(res, 200, body, "text/html; charset=utf-8");
 }
 
-async function serveScript(res, rawKey) {
-  const result = await validateKey(rawKey);
+async function serveScript(res, rawKey, accountName) {
+  const result = await validateKey(rawKey, accountName);
   const script = result.valid
     ? result.script || "-- Key hợp lệ nhưng chưa có script được gán."
     : `error("[Async Key System] ${luaEscape(result.message || "Key không hợp lệ.")}")`;
@@ -546,10 +642,20 @@ async function route(req, res) {
       });
     }
     if (pathname === "/api/validate" || pathname === "/api/check") {
-      return sendJson(res, await validateKey(url.searchParams.get("key") || ""));
+      return sendJson(
+        res,
+        await validateKey(
+          url.searchParams.get("key") || "",
+          url.searchParams.get("account") || "",
+        ),
+      );
     }
     if (pathname === "/api/script") {
-      return serveScript(res, url.searchParams.get("key") || "");
+      return serveScript(
+        res,
+        url.searchParams.get("key") || "",
+        url.searchParams.get("account") || "",
+      );
     }
     if (pathname === "/api/admin/keys") {
       adminToken(req);
@@ -561,7 +667,7 @@ async function route(req, res) {
   if (method === "POST") {
     if (pathname === "/api/validate" || pathname === "/api/check") {
       const body = await readBody(req);
-      return sendJson(res, await validateKey(body.key));
+      return sendJson(res, await validateKey(body.key, body.account));
     }
     if (pathname === "/api/admin/login") return adminLogin(req, res);
     if (pathname === "/api/admin/logout") {
@@ -578,7 +684,11 @@ async function route(req, res) {
         throw new ApiError(413, "Script quá lớn.");
       }
       const note = String(body.note || "").trim().slice(0, 200);
-      return sendJson(res, { ok: true, entry: await createKey(duration, script, note) });
+      const maxAccounts = parseMaxAccounts(body);
+      return sendJson(res, {
+        ok: true,
+        entry: await createKey(duration, script, note, maxAccounts),
+      });
     }
     if (pathname === "/api/admin/keys/update") {
       adminToken(req);
@@ -588,6 +698,20 @@ async function route(req, res) {
       adminToken(req);
       const body = await readBody(req);
       return sendJson(res, { ok: true, deleted: await deleteKey(body.key) });
+    }
+    if (pathname === "/api/admin/loader") {
+      adminToken(req);
+      const body = await readBody(req);
+      const script = String(body.script ?? "");
+      if (!script.trim()) throw new ApiError(400, "Chưa nhập script gốc.");
+      if (Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) {
+        throw new ApiError(413, "Script quá lớn.");
+      }
+      const apiUrl = String(body.api_url || "").trim().replace(/\/+$/, "");
+      if (!/^https?:\/\/[^\s"']+$/.test(apiUrl)) {
+        throw new ApiError(400, "API URL không hợp lệ.");
+      }
+      return sendJson(res, { ok: true, loader: await buildLoader(script, apiUrl) });
     }
     throw new ApiError(404, "Không tìm thấy đường dẫn.");
   }
@@ -633,5 +757,7 @@ module.exports = {
   generateKey,
   normalizeScript,
   entryStatus,
+  buildLoader,
+  luaLongString,
   ApiError,
 };
