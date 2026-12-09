@@ -1,6 +1,6 @@
 # Async Key System
 
-Key system cho Roblox: server Python **không cần thư viện ngoài**, key lưu trong **GitHub Gist**, admin tạo key kèm hạn sử dụng (`-1` = vĩnh viễn), và script Roblox có thể xác minh key qua API.
+Key system cho Roblox: server **Node.js không dùng npm package nào** (chỉ built-in modules), key lưu trong **GitHub Gist**, admin tạo key kèm hạn sử dụng (`-1` = vĩnh viễn), và script Roblox có thể xác minh key qua API.
 
 Key có định dạng: `ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY`
 
@@ -8,21 +8,31 @@ Key có định dạng: `ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY`
 
 ```
 roblox-keysystem/
-├── server.py          # HTTP server + API + admin API (Python stdlib)
-├── keysystem.lua      # Loader cho Roblox (GUI nhập key → xác minh → chạy script)
+├── server.js            # HTTP server + API + admin API (Node built-ins)
+├── package.json         # không có dependencies
+├── keysystem.lua        # Loader cho Roblox (GUI nhập key → xác minh → chạy script)
 ├── static/
-│   ├── index.html     # Trang kiểm tra key
-│   └── admin.html     # Menu admin
-├── data/keys.json     # Chỉ dùng khi chưa cấu hình Gist
+│   ├── index.html       # Trang kiểm tra key
+│   └── admin.html       # Menu admin
+├── tests/server.test.js # Test bằng node:test
+├── data/keys.json       # Chỉ dùng khi chưa cấu hình Gist
 └── README.md
 ```
 
 ## Chạy thử
 
+Yêu cầu Node.js 20+ (đã dùng built-in `fetch`).
+
 ```bash
 cd roblox-keysystem
-python3 server.py
+npm start          # hoặc: node server.js
 # mở http://localhost:8080  (admin: http://localhost:8080/admin)
+```
+
+Chạy test:
+
+```bash
+npm test           # hoặc: node --test tests/
 ```
 
 Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`. Mật khẩu admin mặc định: `11082012`.
@@ -57,7 +67,7 @@ Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`. Mật 
    export GITHUB_TOKEN="ghp_..."
    export GIST_ID="<id của gist>"
    export ADMIN_PASSWORD="mat-khau-moi"
-   python3 server.py
+   node server.js
    ```
 
    Khi đã có `GITHUB_TOKEN` + `GIST_ID`, mọi key được đọc/ghi trực tiếp vào Gist (không dùng file local nữa).
@@ -130,10 +140,10 @@ Sau đó chạy file này bằng executor. Loader hiện hộp thoại nhập ke
 
 ## Deploy lên Railway
 
-Tạo service từ thư mục này (Railpack tự nhận Python), start command:
+Tạo service từ thư mục này (Railpack tự nhận Node qua `package.json`), start command:
 
 ```bash
-python3 server.py
+node server.js
 ```
 
 Sau đó đặt `ADMIN_PASSWORD`, `GITHUB_TOKEN`, `GIST_ID` trong Variables.

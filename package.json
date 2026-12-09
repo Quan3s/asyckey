@@ -1,0 +1,14 @@
+{
+  "name": "asyckey",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Roblox key system server with GitHub Gist storage (Node.js, no dependencies)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
