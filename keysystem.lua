@@ -21,9 +21,49 @@ local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
-local accountName = player.Name
-local accountId = player.UserId
 local KEY_FILE = "async_keysystem_key.txt"
+
+-- Lấy thông tin account từ executor nếu có hàm riêng, fallback về LocalPlayer.
+local function firstResult(...)
+    for _, fn in ipairs({ ... }) do
+        if type(fn) == "function" then
+            local ok, value = pcall(fn)
+            if ok and value ~= nil and tostring(value) ~= "" then
+                return value
+            end
+        end
+    end
+    return nil
+end
+
+local function resolveAccountName()
+    local candidate = firstResult(getname, getusername, get_account_name)
+    if type(candidate) == "string" and candidate:match("^[%w_]+$")
+        and #candidate >= 3 and #candidate <= 20 then
+        return candidate
+    end
+    return player.Name
+end
+
+local function resolveUserId()
+    local candidate = tonumber(firstResult(getuserid, get_user_id, getaccountid))
+    if candidate and candidate > 0 then
+        return candidate
+    end
+    return player.UserId
+end
+
+local function resolveHwid()
+    local candidate = firstResult(gethwid, get_hwid)
+    if candidate ~= nil then
+        return tostring(candidate)
+    end
+    return ""
+end
+
+local accountName = resolveAccountName()
+local accountId = resolveUserId()
+local hwid = resolveHwid()
 
 local existing = playerGui:FindFirstChild("AsyncKeySystem")
 if existing then
@@ -117,6 +157,9 @@ end
 -- Networking (POST trước, fallback GET để không lộ key trên URL nếu được)
 -- ===========================================================================
 local accountQuery = "account=" .. urlEncode(accountName) .. "&user_id=" .. tostring(accountId)
+if hwid ~= "" then
+    accountQuery = accountQuery .. "&hwid=" .. urlEncode(hwid)
+end
 
 local function httpPost(path, payload)
     if type(game.HttpPost) ~= "function" then
@@ -142,7 +185,7 @@ local function httpGet(path, query)
 end
 
 local function validateKey(key)
-    local payload = { key = key, account = accountName, user_id = accountId }
+    local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
     local body = httpPost("/api/validate", payload)
     if not body then
         body = httpGet("/api/validate", "key=" .. urlEncode(key) .. "&" .. accountQuery)
@@ -160,7 +203,7 @@ local function validateKey(key)
 end
 
 local function fetchScript(key)
-    local payload = { key = key, account = accountName, user_id = accountId }
+    local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
     local body = httpPost("/api/script", payload)
     if not body then
         body = httpGet("/api/script", "key=" .. urlEncode(key) .. "&" .. accountQuery)

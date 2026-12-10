@@ -124,7 +124,7 @@ Key sai / hết hạn / bị thu hồi / hết account:
 ```
 
 - `expires_at`: Unix timestamp, `null` = vĩnh viễn.
-- Nếu key có giới hạn account, `account` là bắt buộc và phải đúng dạng `^[A-Za-z0-9_]{3,20}$`. Lần đầu xác minh sẽ bind account (kèm `user_id` nếu có) vào key; account khác bị từ chối với `reason: "account_limit"`.
+- Nếu key có giới hạn account, `account` là bắt buộc và phải đúng dạng `^[A-Za-z0-9_]{3,20}$`. Có thể gửi kèm `user_id` (số) và `hwid` (8-128 ký tự `[A-Za-z0-9_.:-]`). Lần đầu xác minh sẽ bind account + user_id + hwid vào key; các lần sau khớp theo `user_id`, nếu thiếu thì theo `hwid`, cuối cùng mới theo tên account. Account khác bị từ chối với `reason: "account_limit"`.
 - `/api/validate` **không trả script**. Script chỉ trả qua `/api/script`.
 
 ### `GET/POST /api/check`
@@ -162,7 +162,7 @@ Mở `keysystem.lua`, sửa dòng đầu:
 local API_URL = "https://your-app.up.railway.app"
 ```
 
-Loader gửi kèm `account` + `user_id` của người chơi, ưu tiên POST (`game:HttpPost`) và fallback GET. Sau khi key hợp lệ, loader gọi `/api/script` để lấy script và chạy.
+Loader tự lấy `account`/`user_id` từ môi trường executor: ưu tiên hàm riêng nếu có (`getname`, `getuserid`...), fallback về `LocalPlayer.Name` / `LocalPlayer.UserId`; HWID lấy từ `gethwid()` hoặc `get_hwid()` nếu executor hỗ trợ. Loader gửi kèm các giá trị này, ưu tiên POST (`game:HttpPost`) và fallback GET. Sau khi key hợp lệ, loader gọi `/api/script` để lấy script và chạy.
 
 ## Deploy lên Railway
 

@@ -400,6 +400,14 @@
     return new Date(ts * 1000).toLocaleString("vi-VN");
   }
 
+  function accountLabel(account) {
+    if (typeof account === "string") return account;
+    const bits = [];
+    if (account.user_id) bits.push(account.user_id);
+    if (account.hwid) bits.push(`hwid:${String(account.hwid).slice(0, 8)}…`);
+    return bits.length ? `${account.name} (${bits.join(", ")})` : account.name;
+  }
+
   function escapeHtml(text) {
     return String(text == null ? "" : text)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -540,7 +548,7 @@
         ? `${item.accounts_used}/${item.max_accounts}`
         : `${item.accounts_used}/∞`;
       const accountTitle = (item.accounts || [])
-        .map((a) => typeof a === "string" ? a : (a.user_id ? `${a.name} (${a.user_id})` : a.name))
+        .map(accountLabel)
         .join(", ");
       return '<tr>' +
         '<td><div class="keycell">' + escapeHtml(item.key) + '</div></td>' +
@@ -611,7 +619,7 @@
     const used = item.accounts_used || 0;
     const max = item.max_accounts > 0 ? item.max_accounts : "∞";
     const names = (item.accounts || [])
-      .map((a) => typeof a === "string" ? a : (a.user_id ? `${a.name} (${a.user_id})` : a.name))
+      .map(accountLabel)
       .join(", ");
     $("#editAccounts").textContent = (item.accounts || []).length
       ? `Account đã bind (${used}/${max}): ${names}`

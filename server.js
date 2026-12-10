@@ -316,12 +316,13 @@ function normalizeAccountsInPlace(entry) {
   entry.accounts = entry.accounts
     .map((item) => {
       if (typeof item === "string") {
-        return { name: item, user_id: null, first_used: null };
+        return { name: item, user_id: null, hwid: null, first_used: null };
       }
       if (item && typeof item === "object") {
         return {
           name: String(item.name || ""),
           user_id: item.user_id ?? null,
+          hwid: item.hwid ?? null,
           first_used: item.first_used ?? null,
         };
       }
@@ -335,6 +336,7 @@ function publicAccounts(entry) {
   return normalizeAccountsInPlace(entry).map((item) => ({
     name: item.name,
     user_id: item.user_id,
+    hwid: item.hwid,
   }));
 }
 
@@ -355,7 +357,7 @@ function publicEntry(key, entry) {
   };
 }
 
-function parseAccountIdentity(accountName, userId) {
+function parseAccountIdentity(accountName, userId, hwidValue) {
   const name = String(accountName || "").trim();
   if (!name) {
     return { ok: false, reason: "account_required", message: "Cần gửi tên account Roblox (account)." };
@@ -375,12 +377,23 @@ function parseAccountIdentity(accountName, userId) {
     }
     uid = parsed;
   }
-  return { ok: true, name, userId: uid };
+  let hwid = null;
+  const rawHwid = String(hwidValue || "").trim();
+  if (rawHwid) {
+    if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(rawHwid)) {
+      return { ok: false, reason: "account_invalid", message: "hwid không hợp lệ." };
+    }
+    hwid = rawHwid;
+  }
+  return { ok: true, name, userId: uid, hwid };
 }
 
 function accountMatches(bound, identity) {
   if (bound.user_id && identity.userId) {
     return Number(bound.user_id) === identity.userId;
+  }
+  if (bound.hwid && identity.hwid) {
+    return String(bound.hwid) === identity.hwid;
   }
   return String(bound.name).toLowerCase() === identity.name.toLowerCase();
 }
@@ -516,7 +529,7 @@ async function deleteKey(value) {
   });
 }
 
-async function validateKey(rawKey, accountName, userId, options = {}) {
+async function validateKey(rawKey, accountName, userId, hwid, options = {}) {
   const key = normalizeKey(rawKey);
   if (!key) return { valid: false, reason: "missing", message: "Thiếu key." };
 
@@ -536,7 +549,7 @@ async function validateKey(rawKey, accountName, userId, options = {}) {
     return validResult(key, entry, maxAccounts, accounts.length, includeScript);
   }
 
-  const identity = parseAccountIdentity(accountName, userId);
+  const identity = parseAccountIdentity(accountName, userId, hwid);
   if (!identity.ok) {
     return { valid: false, reason: identity.reason, message: identity.message };
   }
@@ -566,7 +579,12 @@ async function validateKey(rawKey, accountName, userId, options = {}) {
           message: `Key đã đủ ${max} account.`,
         };
       }
-      accounts.push({ name: identity.name, user_id: identity.userId, first_used: nowTs() });
+      accounts.push({
+        name: identity.name,
+        user_id: identity.userId,
+        hwid: identity.hwid,
+        first_used: nowTs(),
+      });
       entry.updated_at = nowTs();
       await target.save(data);
     }
@@ -574,7 +592,7 @@ async function validateKey(rawKey, accountName, userId, options = {}) {
   });
 }
 
-async function checkKey(rawKey, accountName, userId) {
+async function checkKey(rawKey, accountName, userId, hwid) {
   const key = normalizeKey(rawKey);
   if (!key) return { valid: false, reason: "missing", message: "Thiếu key." };
   const data = await getStore().load();
@@ -593,7 +611,7 @@ async function checkKey(rawKey, accountName, userId) {
   if (!String(accountName || "").trim()) {
     return { valid: false, reason: "account_required", message: "Key này cần account Roblox." };
   }
-  const identity = parseAccountIdentity(accountName, userId);
+  const identity = parseAccountIdentity(accountName, userId, hwid);
   if (!identity.ok) {
     return { valid: false, reason: identity.reason, message: identity.message };
   }
@@ -910,8 +928,8 @@ async function serveStatic(res, name, headOnly = false) {
   sendRaw(res, 200, body, "text/html; charset=utf-8", headOnly);
 }
 
-async function serveScript(res, rawKey, accountName, userId) {
-  const result = await validateKey(rawKey, accountName, userId, { includeScript: true });
+async function serveScript(res, rawKey, accountName, userId, hwid) {
+  const result = await validateKey(rawKey, accountName, userId, hwid, { includeScript: true });
   const script = result.valid
     ? result.script || "-- Key hợp lệ nhưng chưa có script được gán."
     : `error("[Async Key System] ${luaEscape(result.message || "Key không hợp lệ.")}")`;
@@ -974,6 +992,7 @@ async function route(req, res) {
           url.searchParams.get("key") || "",
           url.searchParams.get("account") || "",
           url.searchParams.get("user_id") || "",
+          url.searchParams.get("hwid") || "",
         ),
       );
     }
@@ -984,6 +1003,7 @@ async function route(req, res) {
           url.searchParams.get("key") || "",
           url.searchParams.get("account") || "",
           url.searchParams.get("user_id") || "",
+          url.searchParams.get("hwid") || "",
         ),
       );
     }
@@ -993,6 +1013,7 @@ async function route(req, res) {
         url.searchParams.get("key") || "",
         url.searchParams.get("account") || "",
         url.searchParams.get("user_id") || "",
+        url.searchParams.get("hwid") || "",
       );
     }
     if (pathname === "/api/admin/keys") {
@@ -1012,15 +1033,15 @@ async function route(req, res) {
     }
     if (pathname === "/api/validate") {
       const body = await readBody(req);
-      return sendJson(res, await validateKey(body.key, body.account, body.user_id));
+      return sendJson(res, await validateKey(body.key, body.account, body.user_id, body.hwid));
     }
     if (pathname === "/api/check") {
       const body = await readBody(req);
-      return sendJson(res, await checkKey(body.key, body.account, body.user_id));
+      return sendJson(res, await checkKey(body.key, body.account, body.user_id, body.hwid));
     }
     if (pathname === "/api/script") {
       const body = await readBody(req);
-      return serveScript(res, body.key, body.account, body.user_id);
+      return serveScript(res, body.key, body.account, body.user_id, body.hwid);
     }
     if (pathname === "/api/admin/login") return adminLogin(req, res);
     if (pathname === "/api/admin/logout") {

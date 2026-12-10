@@ -273,6 +273,34 @@ test("bind theo user_id ổn định hơn tên account", async () => {
   assert.equal(sameIdOtherName.data.valid, true);
 });
 
+test("dùng hwid khi client không gửi user_id", async () => {
+  const token = await login();
+  const entry = await createKey(token, { max_accounts: 1 });
+  const key = entry.key;
+
+  const first = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&user_id=111&hwid=abcdef1234567890`,
+  );
+  assert.equal(first.data.valid, true);
+
+  const sameHwid = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=OtherName&hwid=abcdef1234567890`,
+  );
+  assert.equal(sameHwid.data.valid, true);
+
+  const otherHwid = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=OtherName&hwid=ffff000011112222`,
+  );
+  assert.equal(otherHwid.data.valid, false);
+  assert.equal(otherHwid.data.reason, "account_limit");
+
+  const badHwid = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&hwid=bad`,
+  );
+  assert.equal(badHwid.data.valid, false);
+  assert.equal(badHwid.data.reason, "account_invalid");
+});
+
 test("/api/check chỉ đọc, không bind account", async () => {
   const token = await login();
   const entry = await createKey(token, { max_accounts: 1 });
