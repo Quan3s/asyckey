@@ -337,25 +337,10 @@
   const $ = (sel) => document.querySelector(sel);
   let keys = [];
   let editingKey = null;
-  let loginShownAt = Date.now();
-
-  function clientFingerprint() {
-    let fp = localStorage.getItem("aks_fp");
-    if (!fp) {
-      const raw = crypto.randomUUID
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      fp = raw.replace(/[^A-Za-z0-9_-]/g, "");
-      localStorage.setItem("aks_fp", fp);
-    }
-    return fp;
-  }
-
-  const FINGERPRINT = clientFingerprint();
 
   async function api(path, options = {}) {
     const { method = "GET", body } = options;
-    const headers = { "X-Client-Fingerprint": FINGERPRINT };
+    const headers = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const res = await fetch(path, {
       method,
@@ -418,17 +403,10 @@
   $("#loginForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     $("#loginError").textContent = "";
-    if (Date.now() - loginShownAt < 1000) {
-      $("#loginError").textContent = "Đợi 1 giây rồi đăng nhập (chống bot).";
-      return;
-    }
     try {
       await api("/api/admin/login", {
         method: "POST",
-        body: {
-          password: $("#password").value,
-          elapsed_ms: Date.now() - loginShownAt,
-        },
+        body: { password: $("#password").value },
       });
       showDashboard();
     } catch (err) {
@@ -437,7 +415,6 @@
   });
 
   function showLogin() {
-    loginShownAt = Date.now();
     $("#loginView").classList.remove("hidden");
     $("#dashView").classList.add("hidden");
     $("#logoutBtn").classList.add("hidden");

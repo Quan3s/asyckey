@@ -25,7 +25,9 @@ local KEY_FILE = "async_keysystem_key.txt"
 
 -- Lấy thông tin account từ executor nếu có hàm riêng, fallback về LocalPlayer.
 local function firstResult(...)
-    for _, fn in ipairs({ ... }) do
+    local count = select("#", ...)
+    for index = 1, count do
+        local fn = select(index, ...)
         if type(fn) == "function" then
             local ok, value = pcall(fn)
             if ok and value ~= nil and tostring(value) ~= "" then
@@ -53,10 +55,20 @@ local function resolveUserId()
     return player.UserId
 end
 
+local function normalizeHwid(value)
+    local hex = tostring(value):gsub(".", function(char)
+        return string.format("%02x", string.byte(char))
+    end)
+    if #hex > 256 then
+        hex = hex:sub(1, 256)
+    end
+    return hex
+end
+
 local function resolveHwid()
     local candidate = firstResult(gethwid, get_hwid)
     if candidate ~= nil then
-        return tostring(candidate)
+        return normalizeHwid(candidate)
     end
     return ""
 end
@@ -165,7 +177,7 @@ local function httpPost(path, payload)
     if type(game.HttpPost) ~= "function" then
         return nil
     end
-    local ok, body = pcall(game.HttpPost, game, API_URL .. path, HttpService:JSONEncode(payload))
+    local ok, body = pcall(game.HttpPost, game, API_URL .. path, HttpService:JSONEncode(payload), "application/json")
     if ok and type(body) == "string" and body ~= "" then
         return body
     end
@@ -184,20 +196,30 @@ local function httpGet(path, query)
     return nil
 end
 
-local function validateKey(key)
-    local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
-    local body = httpPost("/api/validate", payload)
-    if not body then
-        body = httpGet("/api/validate", "key=" .. urlEncode(key) .. "&" .. accountQuery)
-    end
-    if not body then
-        return nil, "Không kết nối được server keysystem."
+local function decodeJson(body)
+    if type(body) ~= "string" then
+        return nil
     end
     local ok, data = pcall(function()
         return HttpService:JSONDecode(body)
     end)
-    if not ok or type(data) ~= "table" then
-        return nil, "Server trả về dữ liệu không hợp lệ."
+    if ok and type(data) == "table" then
+        return data
+    end
+    return nil
+end
+
+local function validateKey(key)
+    local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
+    local data = decodeJson(httpPost("/api/validate", payload))
+    if not data or data.valid == nil then
+        data = decodeJson(httpGet("/api/validate", "key=" .. urlEncode(key) .. "&" .. accountQuery))
+    end
+    if not data then
+        return nil, "Không kết nối được server keysystem."
+    end
+    if data.valid == nil then
+        return nil, data.error or "Server trả về dữ liệu không hợp lệ."
     end
     return data
 end
@@ -205,7 +227,7 @@ end
 local function fetchScript(key)
     local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
     local body = httpPost("/api/script", payload)
-    if not body then
+    if not body or body:sub(1, 1) == "{" then
         body = httpGet("/api/script", "key=" .. urlEncode(key) .. "&" .. accountQuery)
     end
     return body

@@ -2,6 +2,7 @@
 
 process.env.RATE_LIMIT_BURST = "1000";
 process.env.RATE_LIMIT_PER_MIN = "1000";
+process.env.ADMIN_PASSWORD = "test-admin-password";
 
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -21,7 +22,7 @@ const {
   rateLimit,
 } = require("../server.js");
 
-const ADMIN_PASSWORD = "11082012";
+const ADMIN_PASSWORD = "test-admin-password";
 
 let server;
 let base;
@@ -42,7 +43,7 @@ after(async () => {
 });
 
 async function request(pathname, options = {}) {
-  const { method = "GET", body, token, fingerprint } = options;
+  const { method = "GET", body, token } = options;
   const headers = {};
   let payload;
   if (body !== undefined) {
@@ -50,7 +51,6 @@ async function request(pathname, options = {}) {
     payload = JSON.stringify(body);
   }
   if (token) headers["X-Admin-Token"] = token;
-  if (fingerprint) headers["X-Client-Fingerprint"] = fingerprint;
   const res = await fetch(base + pathname, { method, headers, body: payload });
   const text = await res.text();
   let data;
@@ -110,7 +110,7 @@ test("login sai và đúng mật khẩu, cookie phiên", async () => {
   const res = await fetch(base + "/api/admin/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ password: ADMIN_PASSWORD, elapsed_ms: 1500 }),
+    body: JSON.stringify({ password: ADMIN_PASSWORD }),
   });
   assert.equal(res.status, 200);
   const body = await res.json();
@@ -131,6 +131,25 @@ test("login sai và đúng mật khẩu, cookie phiên", async () => {
 test("admin API yêu cầu token", async () => {
   const { status } = await request("/api/admin/keys");
   assert.equal(status, 401);
+});
+
+test("cookie hỏng trả 401 thay vì 500", async () => {
+  const res = await fetch(base + "/api/admin/keys", {
+    headers: { Cookie: "aks_session=%E0%A4%A" },
+  });
+  assert.equal(res.status, 401);
+});
+
+test("POST JSON vẫn parse khi content-type là form", async () => {
+  const token = await login();
+  const entry = await createKey(token);
+  const res = await fetch(base + "/api/validate", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: JSON.stringify({ key: entry.key }),
+  });
+  const data = await res.json();
+  assert.equal(data.valid, true);
 });
 
 test("vòng đời key: tạo, xác minh, script, thu hồi, xóa", async () => {
@@ -271,20 +290,28 @@ test("bind theo user_id ổn định hơn tên account", async () => {
     `/api/validate?key=${encodeURIComponent(key)}&account=Renamed&user_id=111`,
   );
   assert.equal(sameIdOtherName.data.valid, true);
+
+  // Bỏ hẳn user_id/hwid thì không được fallback về so sánh tên.
+  const nameOnly = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA`,
+  );
+  assert.equal(nameOnly.data.valid, false);
+  assert.equal(nameOnly.data.reason, "account_limit");
 });
 
-test("dùng hwid khi client không gửi user_id", async () => {
+test("dùng hwid (kể cả base64) khi client không gửi user_id", async () => {
   const token = await login();
   const entry = await createKey(token, { max_accounts: 1 });
   const key = entry.key;
+  const hwid = "abc+def/ghi=";
 
   const first = await request(
-    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&user_id=111&hwid=abcdef1234567890`,
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&hwid=${encodeURIComponent(hwid)}`,
   );
   assert.equal(first.data.valid, true);
 
   const sameHwid = await request(
-    `/api/validate?key=${encodeURIComponent(key)}&account=OtherName&hwid=abcdef1234567890`,
+    `/api/validate?key=${encodeURIComponent(key)}&account=OtherName&hwid=${encodeURIComponent(hwid)}`,
   );
   assert.equal(sameHwid.data.valid, true);
 
@@ -388,35 +415,6 @@ test("rate limiter theo IP", () => {
   assert.equal(rateLimit("test-rate-ip", 2, 0), false);
 });
 
-test("login quá nhanh bị chặn", async () => {
-  const { status, data } = await request("/api/admin/login", {
-    method: "POST",
-    fingerprint: "fastfp1234",
-    body: { password: ADMIN_PASSWORD, elapsed_ms: 10 },
-  });
-  assert.equal(status, 429);
-  assert.match(data.error, /quá nhanh/i);
-});
-
-test("login sai 3 lần bị khóa 30 phút theo IP + fingerprint", async () => {
-  const fingerprint = "lockfp12345";
-  for (let i = 0; i < 3; i += 1) {
-    const { status } = await request("/api/admin/login", {
-      method: "POST",
-      fingerprint,
-      body: { password: "wrong", elapsed_ms: 1500 },
-    });
-    assert.equal(status, 401);
-  }
-  const locked = await request("/api/admin/login", {
-    method: "POST",
-    fingerprint,
-    body: { password: ADMIN_PASSWORD, elapsed_ms: 1500 },
-  });
-  assert.equal(locked.status, 429);
-  assert.match(locked.data.error, /Đợi/);
-});
-
 function startFakeGist(initialContent) {
   const state = {
     content: initialContent,
@@ -502,4 +500,21 @@ test("GistStorage phát hiện ghi đè từ tiến trình khác", async () => {
   } finally {
     await new Promise((resolve) => fake.close(resolve));
   }
+});
+
+// Test này để cuối vì nó khóa IP 127.0.0.1 trong 30 phút.
+test("login sai 3 lần bị khóa 30 phút theo IP thật", async () => {
+  for (let i = 0; i < 3; i += 1) {
+    const { status } = await request("/api/admin/login", {
+      method: "POST",
+      body: { password: "wrong" },
+    });
+    assert.equal(status, 401);
+  }
+  const locked = await request("/api/admin/login", {
+    method: "POST",
+    body: { password: ADMIN_PASSWORD },
+  });
+  assert.equal(locked.status, 429);
+  assert.match(locked.data.error, /Đợi/);
 });

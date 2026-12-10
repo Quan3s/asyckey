@@ -6,7 +6,7 @@
  *
  * - Keys are stored in a GitHub Gist (GITHUB_TOKEN + GIST_ID) or a local JSON
  *   file when Gist is not configured.
- * - Admin password defaults to 11082012 (override with ADMIN_PASSWORD).
+ * - ADMIN_PASSWORD is required; the server refuses to start without it.
  * - Roblox clients validate a key through /api/validate or /api/script.
  */
 
@@ -21,7 +21,7 @@ const STATIC_DIR = path.join(BASE_DIR, "static");
 const DATA_DIR = path.join(BASE_DIR, "data");
 const LOCAL_STORE_PATH = path.join(DATA_DIR, "keys.json");
 
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "11082012";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || "").trim();
 const GIST_ID = (process.env.GIST_ID || "").trim();
 const GIST_FILENAME = process.env.GIST_FILENAME || "keys.json";
@@ -39,11 +39,9 @@ const MAX_SCRIPT_BYTES = 512 * 1024;
 
 const LOGIN_MAX_FAILS = 3;
 const LOGIN_LOCK_SECONDS = 30 * 60;
-const LOGIN_MIN_ELAPSED_MS = 1000;
 const LOGIN_MAP_MAX = 5000;
-const GLOBAL_MAX_FAILS = 200;
-const GLOBAL_LOCK_SECONDS = 5 * 60;
 const ACCOUNT_RE = /^[A-Za-z0-9_]{3,20}$/;
+const HWID_RE = /^[A-Za-z0-9_.:+/=-]{8,256}$/;
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -380,7 +378,7 @@ function parseAccountIdentity(accountName, userId, hwidValue) {
   let hwid = null;
   const rawHwid = String(hwidValue || "").trim();
   if (rawHwid) {
-    if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(rawHwid)) {
+    if (!HWID_RE.test(rawHwid)) {
       return { ok: false, reason: "account_invalid", message: "hwid không hợp lệ." };
     }
     hwid = rawHwid;
@@ -389,11 +387,17 @@ function parseAccountIdentity(accountName, userId, hwidValue) {
 }
 
 function accountMatches(bound, identity) {
-  if (bound.user_id && identity.userId) {
-    return Number(bound.user_id) === identity.userId;
+  // Nếu key đã bind user_id/hwid thì request BẮT BUỘC phải gửi và khớp,
+  // không được fallback về so sánh tên.
+  if (bound.user_id) {
+    return identity.userId !== null
+      && identity.userId !== undefined
+      && Number(bound.user_id) === identity.userId;
   }
-  if (bound.hwid && identity.hwid) {
-    return String(bound.hwid) === identity.hwid;
+  if (bound.hwid) {
+    return identity.hwid !== null
+      && identity.hwid !== undefined
+      && String(bound.hwid) === identity.hwid;
   }
   return String(bound.name).toLowerCase() === identity.name.toLowerCase();
 }
@@ -684,9 +688,6 @@ function enforceRateLimit(req) {
 
 const sessions = new Map();
 const loginFailures = new Map();
-let globalFailureWindowStart = 0;
-let globalFailureCount = 0;
-let globalLockUntil = 0;
 
 function createSession() {
   const token = crypto.randomBytes(32).toString("base64url");
@@ -722,13 +723,8 @@ function clientIp(req) {
   return req.socket.remoteAddress || "unknown";
 }
 
-function clientFingerprint(req) {
-  const raw = String(req.headers["x-client-fingerprint"] || "").trim();
-  return /^[A-Za-z0-9_-]{8,128}$/.test(raw) ? raw : "unknown";
-}
-
 function loginThrottleKey(req) {
-  return `${clientIp(req)}|${clientFingerprint(req)}`;
+  return clientIp(req);
 }
 
 function loginRetryAfter(throttleKey) {
@@ -740,18 +736,6 @@ function loginRetryAfter(throttleKey) {
   return 0;
 }
 
-function registerGlobalFailure() {
-  const now = Date.now();
-  if (now - globalFailureWindowStart > 10 * 60 * 1000) {
-    globalFailureWindowStart = now;
-    globalFailureCount = 0;
-  }
-  globalFailureCount += 1;
-  if (globalFailureCount >= GLOBAL_MAX_FAILS) {
-    globalLockUntil = now + GLOBAL_LOCK_SECONDS * 1000;
-  }
-}
-
 function registerLoginFailure(throttleKey) {
   const item = loginFailures.get(throttleKey) || { count: 0, lockedUntil: 0, lastAt: 0 };
   item.count += 1;
@@ -761,7 +745,6 @@ function registerLoginFailure(throttleKey) {
     item.count = 0;
   }
   loginFailures.set(throttleKey, item);
-  registerGlobalFailure();
   if (loginFailures.size > LOGIN_MAP_MAX) {
     let oldestKey = null;
     let oldestAt = Infinity;
@@ -860,8 +843,10 @@ async function readBody(req) {
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   if (!raw) return {};
+  const trimmed = raw.trim();
+  const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
   const ctype = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-  if (ctype === "application/x-www-form-urlencoded") {
+  if (ctype === "application/x-www-form-urlencoded" && !looksJson) {
     return Object.fromEntries(new URLSearchParams(raw));
   }
   let data;
@@ -880,7 +865,14 @@ function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || "").split(";")) {
     const index = part.indexOf("=");
-    if (index > -1) out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+    if (index === -1) continue;
+    const name = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    try {
+      out[name] = decodeURIComponent(value);
+    } catch {
+      // Bỏ qua cookie hỏng thay vì làm sập request.
+    }
   }
   return out;
 }
@@ -938,18 +930,10 @@ async function serveScript(res, rawKey, accountName, userId, hwid) {
 
 async function adminLogin(req, res) {
   const throttleKey = loginThrottleKey(req);
-  const retry = Math.max(
-    loginRetryAfter(throttleKey),
-    Math.ceil((globalLockUntil - Date.now()) / 1000),
-  );
+  const retry = loginRetryAfter(throttleKey);
   if (retry > 0) throw new ApiError(429, `Thử quá nhiều lần. Đợi ${retry} giây.`);
 
   const body = await readBody(req);
-  const elapsed = Number(body.elapsed_ms);
-  if (Number.isFinite(elapsed) && elapsed < LOGIN_MIN_ELAPSED_MS) {
-    registerLoginFailure(throttleKey);
-    throw new ApiError(429, "Thao tác quá nhanh. Đợi 1 giây rồi thử lại.");
-  }
   if (!safeEqual(body.password || "", ADMIN_PASSWORD)) {
     registerLoginFailure(throttleKey);
     throw new ApiError(401, "Sai mật khẩu admin.");
@@ -1109,12 +1093,13 @@ function createServer() {
 }
 
 function main() {
+  if (!ADMIN_PASSWORD) {
+    console.error("[keysystem] Thiếu ADMIN_PASSWORD. Đặt biến môi trường trước khi chạy.");
+    process.exit(1);
+  }
   const server = createServer();
   server.listen(PORT, HOST, () => {
     console.log(`[keysystem] http://${HOST}:${PORT}  storage=${getStore().mode}`);
-    if (ADMIN_PASSWORD === "11082012") {
-      console.error("[keysystem] CẢNH BÁO: đang dùng mật khẩu admin mặc định. Đặt ADMIN_PASSWORD khi deploy.");
-    }
     if (!TRUST_PROXY) {
       console.log("[keysystem] TRUST_PROXY=0: dùng socket IP. Bật TRUST_PROXY=1 khi chạy sau proxy.");
     }

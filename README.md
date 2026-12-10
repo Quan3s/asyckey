@@ -26,9 +26,11 @@ Yêu cầu Node.js 20+ (dùng built-in `fetch`).
 ```bash
 git clone <repo-url> asyckey
 cd asyckey
-npm start          # hoặc: node server.js
+ADMIN_PASSWORD="mat-khau-cua-ban" npm start   # hoặc: ADMIN_PASSWORD=... node server.js
 # mở http://localhost:8080  (admin: http://localhost:8080/admin)
 ```
+
+`ADMIN_PASSWORD` là bắt buộc: thiếu biến này server sẽ không khởi động.
 
 Chạy test:
 
@@ -36,7 +38,7 @@ Chạy test:
 npm test           # hoặc: node --test
 ```
 
-Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`. Mật khẩu admin mặc định: `11082012`.
+Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`.
 
 ## Cấu hình lưu key vào GitHub Gist
 
@@ -81,7 +83,7 @@ Mỗi lần ghi, server lưu bản backup vào `keys.json.bak` trong gist và t�
 | Biến | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `PORT` | `8080` | Cổng server |
-| `ADMIN_PASSWORD` | `11082012` | Mật khẩu admin |
+| `ADMIN_PASSWORD` | — (bắt buộc) | Mật khẩu admin |
 | `GITHUB_TOKEN` | — | Token GitHub có quyền gist |
 | `GIST_ID` | — | ID gist chứa file key |
 | `GIST_FILENAME` | `keys.json` | Tên file trong gist |
@@ -152,7 +154,7 @@ Mở `/admin`, đăng nhập bằng mật khẩu admin (cookie phiên `HttpOnly`
 - Xem trạng thái, hạn dùng, sửa script/gia hạn, thu hồi hoặc xóa key.
 - **Load keysystem**: chọn API URL và tạo loader Luau có menu nhập key (drag được, hỗ trợ PC + mobile, nút Hủy, tự lưu key nếu executor hỗ trợ file), copy hoặc tải file `.lua`. Loader không chứa script gốc: script được server trả sau khi key hợp lệ.
 
-Đăng nhập admin: sai **3 lần** sẽ khóa **30 phút** theo IP + fingerprint trình duyệt; submit nhanh hơn 1 giây bị chặn.
+Đăng nhập admin: sai **3 lần** sẽ khóa **30 phút** theo IP thật (khi chạy sau proxy nhớ bật `TRUST_PROXY=1`).
 
 ## Roblox loader
 
