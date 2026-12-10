@@ -84,7 +84,8 @@
     color: transparent;
   }
   .sub { margin: 0 0 22px; color: var(--muted); font-size: 14px; line-height: 1.5; }
-  form { display: flex; gap: 10px; }
+  form { display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 10px; }
   input {
     flex: 1;
     min-width: 0;
@@ -174,7 +175,7 @@
   .hidden { display: none !important; }
   @media (max-width: 480px) {
     .card { padding: 22px; }
-    form { flex-direction: column; }
+    .row { flex-direction: column; }
   }
 </style>
 </head>
@@ -183,11 +184,14 @@
 <main class="card">
   <span class="badge">ROBLOX KEY SYSTEM</span>
   <h1>Async Key System</h1>
-  <p class="sub">Nhập key để xác minh và tải script được gán cho key đó.</p>
+  <p class="sub">Nhập key để kiểm tra trạng thái. Trang này chỉ kiểm tra, không bind account.</p>
 
   <form id="checkForm">
     <input id="keyInput" placeholder="ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY" autocomplete="off" spellcheck="false">
-    <button type="submit">Xác minh</button>
+    <div class="row">
+      <input id="accountInput" placeholder="Account Roblox (nếu key giới hạn account)" autocomplete="off" spellcheck="false">
+      <button type="submit">Kiểm tra</button>
+    </div>
   </form>
 
   <div id="result" class="result hidden"></div>
@@ -213,23 +217,40 @@ loadstring(game:HttpGet("<span class="origin"></span>/api/script?key=YOUR_KEY&am
     box.classList.remove("hidden");
   }
 
+  function esc(text) {
+    return String(text == null ? "" : text)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
   $("#checkForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const key = $("#keyInput").value.trim();
+    const account = $("#accountInput").value.trim();
     if (!key) { showResult('<span class="tag">Thiếu key.</span>', "bad"); return; }
     try {
-      const res = await fetch("/api/validate?key=" + encodeURIComponent(key));
-      const data = await res.json();
+      const res = await fetch("/api/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, account }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showResult('<span class="tag">Lỗi</span><br>' + esc(data.error || ("HTTP " + res.status)), "bad");
+        return;
+      }
       if (data.valid) {
-        const expiry = data.expires_at ? new Date(data.expires_at * 1000).toLocaleString("vi-VN") : "Vĩnh viễn";
-        const script = data.script || "-- Chưa có script được gán.";
-        showResult(
-          '<span class="tag">Key hợp lệ ✓</span><br>Hết hạn: ' + expiry +
-          '<pre>' + script.replace(/&/g, "&amp;").replace(/</g, "&lt;") + '</pre>',
-          "ok"
-        );
+        const expiry = data.expires_at
+          ? new Date(data.expires_at * 1000).toLocaleString("vi-VN")
+          : "Vĩnh viễn";
+        let extra = "";
+        if (data.can_bind) {
+          extra = "<br>Account <b>" + esc(account) + "</b> có thể dùng key này (bind ở lần chạy loader).";
+        } else if (data.max_accounts > 0) {
+          extra = "<br>Account đã dùng: " + (data.accounts_used || 0) + "/" + data.max_accounts;
+        }
+        showResult('<span class="tag">Key hợp lệ ✓</span><br>Hết hạn: ' + expiry + extra, "ok");
       } else {
-        showResult('<span class="tag">Key không hợp lệ ✕</span><br>' + (data.message || "Không xác minh được."), "bad");
+        showResult('<span class="tag">Chưa dùng được ✕</span><br>' + esc(data.message || "Không xác minh được."), "bad");
       }
     } catch (err) {
       showResult('<span class="tag">Lỗi kết nối</span><br>Không gọi được API.', "bad");

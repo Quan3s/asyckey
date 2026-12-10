@@ -30,8 +30,20 @@ const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || "0.0.0.0";
 const SESSION_TTL = Number(process.env.SESSION_TTL || 12 * 3600);
 const READ_CACHE_TTL = Number(process.env.READ_CACHE_TTL || 5);
+const TRUST_PROXY = /^(1|true|yes)$/i.test(process.env.TRUST_PROXY || "");
+const ALLOW_INSECURE_HTTP = /^(1|true|yes)$/i.test(process.env.ALLOW_INSECURE_HTTP || "");
+const RATE_LIMIT_PER_MIN = Number(process.env.RATE_LIMIT_PER_MIN || 60);
+const RATE_LIMIT_BURST = Number(process.env.RATE_LIMIT_BURST || 15);
 const KEY_PREFIX = "ASYNCTAS";
 const MAX_SCRIPT_BYTES = 512 * 1024;
+
+const LOGIN_MAX_FAILS = 3;
+const LOGIN_LOCK_SECONDS = 30 * 60;
+const LOGIN_MIN_ELAPSED_MS = 1000;
+const LOGIN_MAP_MAX = 5000;
+const GLOBAL_MAX_FAILS = 200;
+const GLOBAL_LOCK_SECONDS = 5 * 60;
+const ACCOUNT_RE = /^[A-Za-z0-9_]{3,20}$/;
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -39,6 +51,8 @@ class ApiError extends Error {
     this.status = status;
   }
 }
+
+class StorageError extends Error {}
 
 const nowTs = () => Math.floor(Date.now() / 1000);
 
@@ -57,19 +71,35 @@ class LocalStorage {
   }
 
   async load() {
+    let raw;
     try {
-      const raw = await fsp.readFile(this.file, "utf8");
-      const data = JSON.parse(raw);
-      if (!data || typeof data !== "object" || Array.isArray(data)) return { keys: {} };
-      if (!data.keys || typeof data.keys !== "object") data.keys = {};
-      return data;
-    } catch {
-      return { keys: {} };
+      raw = await fsp.readFile(this.file, "utf8");
+    } catch (err) {
+      if (err.code === "ENOENT") return { keys: {} };
+      throw new StorageError(`Không đọc được file key: ${err.message}`);
     }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw new StorageError("File key local bị hỏng JSON. Không ghi đè để tránh mất key.");
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new StorageError("File key local không phải JSON object.");
+    }
+    if (!data.keys || typeof data.keys !== "object" || Array.isArray(data.keys)) {
+      throw new StorageError("File key local thiếu object keys.");
+    }
+    return data;
   }
 
   async save(data) {
     const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      await fsp.copyFile(this.file, `${this.file}.bak`);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw new StorageError(`Không backup được file key: ${err.message}`);
+    }
     await fsp.writeFile(tmp, JSON.stringify(data, null, 2), "utf8");
     await fsp.rename(tmp, this.file);
   }
@@ -85,10 +115,11 @@ class GistStorage {
     this.cacheTtl = cacheTtl;
     this.cache = null;
     this.cacheAt = 0;
+    this.lastContent = null;
   }
 
   async api(method, payload) {
-    if (!this.gistId) throw new Error("Thiếu GIST_ID.");
+    if (!this.gistId) throw new StorageError("Thiếu GIST_ID.");
     const headers = {
       Authorization: `Bearer ${this.token}`,
       Accept: "application/vnd.github+json",
@@ -104,11 +135,11 @@ class GistStorage {
     try {
       response = await fetch(`${this.apiBase}/gists/${this.gistId}`, options);
     } catch (err) {
-      throw new Error(`Không kết nối được GitHub API: ${err.message}`);
+      throw new StorageError(`Không kết nối được GitHub API: ${err.message}`);
     }
     if (!response.ok) {
       const detail = (await response.text()).slice(0, 300);
-      throw new Error(`GitHub API ${response.status}: ${detail}`);
+      throw new StorageError(`GitHub API ${response.status}: ${detail}`);
     }
     if (response.status === 204) return {};
     return response.json();
@@ -121,10 +152,23 @@ class GistStorage {
         headers: { Authorization: `Bearer ${this.token}`, "User-Agent": "async-key-system" },
       });
     } catch (err) {
-      throw new Error(`Không kết nối được GitHub: ${err.message}`);
+      throw new StorageError(`Không kết nối được GitHub: ${err.message}`);
     }
-    if (!response.ok) throw new Error(`GitHub raw ${response.status}: không đọc được gist.`);
+    if (!response.ok) throw new StorageError(`GitHub raw ${response.status}: không đọc được gist.`);
     return response.text();
+  }
+
+  async extractContent(gist) {
+    const fileInfo = (gist.files || {})[this.filename];
+    if (!fileInfo) {
+      throw new StorageError(`Gist không có file "${this.filename}". Kiểm tra GIST_FILENAME.`);
+    }
+    let content = String(fileInfo.content ?? "");
+    if (fileInfo.truncated && fileInfo.raw_url) {
+      content = String(await this.fetchRaw(fileInfo.raw_url));
+    }
+    if (!content.trim()) throw new StorageError(`File "${this.filename}" trong Gist đang rỗng.`);
+    return content;
   }
 
   async load() {
@@ -132,33 +176,39 @@ class GistStorage {
       return structuredClone(this.cache);
     }
     const gist = await this.api("GET");
-    const fileInfo = (gist.files || {})[this.filename] || {};
-    let content = String(fileInfo.content || "").trim();
-    if (fileInfo.truncated && fileInfo.raw_url) {
-      content = String(await this.fetchRaw(fileInfo.raw_url)).trim();
+    const content = await this.extractContent(gist);
+    let data;
+    try {
+      data = JSON.parse(content);
+    } catch {
+      throw new StorageError("Nội dung Gist không phải JSON hợp lệ. Không ghi đè để tránh mất key.");
     }
-    let data = { keys: {} };
-    if (content) {
-      try {
-        const parsed = JSON.parse(content);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          data = parsed;
-          if (!data.keys || typeof data.keys !== "object") data.keys = {};
-        }
-      } catch {
-        /* giữ data rỗng nếu gist bị hỏng */
-      }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new StorageError("Nội dung Gist không phải JSON object.");
+    }
+    if (!data.keys || typeof data.keys !== "object" || Array.isArray(data.keys)) {
+      throw new StorageError('Gist thiếu object "keys".');
     }
     this.cache = data;
     this.cacheAt = Date.now();
+    this.lastContent = content;
     return structuredClone(data);
   }
 
   async save(data) {
-    const payload = {
-      files: { [this.filename]: { content: JSON.stringify(data, null, 2) } },
-    };
-    await this.api("PATCH", payload);
+    const gist = await this.api("GET");
+    const currentContent = await this.extractContent(gist);
+    if (this.lastContent !== null && currentContent !== this.lastContent) {
+      throw new StorageError("Gist đã bị thay đổi bởi tiến trình khác. Thử lại thao tác.");
+    }
+    const newContent = JSON.stringify(data, null, 2);
+    await this.api("PATCH", {
+      files: {
+        [this.filename]: { content: newContent },
+        [`${this.filename}.bak`]: { content: currentContent },
+      },
+    });
+    this.lastContent = newContent;
     this.cache = structuredClone(data);
     this.cacheAt = Date.now();
   }
@@ -218,10 +268,14 @@ function normalizeKey(value) {
   return String(value || "").trim().toUpperCase();
 }
 
+function luaString(value) {
+  return JSON.stringify(String(value));
+}
+
 function normalizeScript(value) {
   const script = String(value || "").trim();
   if (URL_ONLY_RE.test(script)) {
-    return `loadstring(game:HttpGet("${script.replace(/"/g, "%22")}"))()`;
+    return `loadstring(game:HttpGet(${luaString(script)}))()`;
   }
   return script;
 }
@@ -234,8 +288,58 @@ function entryStatus(entry) {
   return "active";
 }
 
+function entryProblem(entry) {
+  const status = entryStatus(entry);
+  if (status === "revoked") {
+    return { valid: false, reason: "revoked", message: "Key đã bị thu hồi." };
+  }
+  if (status === "expired") {
+    return { valid: false, reason: "expired", message: "Key đã hết hạn." };
+  }
+  return null;
+}
+
+function entryMaxAccounts(entry) {
+  const value = Number(entry.max_accounts);
+  return Number.isInteger(value) && value > 0 ? value : -1;
+}
+
+function toBool(value) {
+  if (typeof value === "string") {
+    return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+  }
+  return Boolean(value);
+}
+
+function normalizeAccountsInPlace(entry) {
+  if (!Array.isArray(entry.accounts)) entry.accounts = [];
+  entry.accounts = entry.accounts
+    .map((item) => {
+      if (typeof item === "string") {
+        return { name: item, user_id: null, first_used: null };
+      }
+      if (item && typeof item === "object") {
+        return {
+          name: String(item.name || ""),
+          user_id: item.user_id ?? null,
+          first_used: item.first_used ?? null,
+        };
+      }
+      return null;
+    })
+    .filter((item) => item && item.name);
+  return entry.accounts;
+}
+
+function publicAccounts(entry) {
+  return normalizeAccountsInPlace(entry).map((item) => ({
+    name: item.name,
+    user_id: item.user_id,
+  }));
+}
+
 function publicEntry(key, entry) {
-  const accounts = Array.isArray(entry.accounts) ? entry.accounts : [];
+  const accounts = publicAccounts(entry);
   return {
     key,
     status: entryStatus(entry),
@@ -251,16 +355,47 @@ function publicEntry(key, entry) {
   };
 }
 
-function entryMaxAccounts(entry) {
-  const value = Number(entry.max_accounts);
-  return Number.isInteger(value) && value > 0 ? value : -1;
+function parseAccountIdentity(accountName, userId) {
+  const name = String(accountName || "").trim();
+  if (!name) {
+    return { ok: false, reason: "account_required", message: "Cần gửi tên account Roblox (account)." };
+  }
+  if (!ACCOUNT_RE.test(name)) {
+    return {
+      ok: false,
+      reason: "account_invalid",
+      message: "Tên account chỉ gồm chữ, số, dấu _ và dài 3-20 ký tự.",
+    };
+  }
+  let uid = null;
+  if (userId !== undefined && userId !== null && String(userId).trim() !== "") {
+    const parsed = Number(userId);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      return { ok: false, reason: "account_invalid", message: "user_id không hợp lệ." };
+    }
+    uid = parsed;
+  }
+  return { ok: true, name, userId: uid };
 }
 
-function toBool(value) {
-  if (typeof value === "string") {
-    return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+function accountMatches(bound, identity) {
+  if (bound.user_id && identity.userId) {
+    return Number(bound.user_id) === identity.userId;
   }
-  return Boolean(value);
+  return String(bound.name).toLowerCase() === identity.name.toLowerCase();
+}
+
+function validResult(key, entry, maxAccounts, used, includeScript) {
+  const result = {
+    valid: true,
+    status: "active",
+    key,
+    expires_at: entry.expires_at ?? null,
+    max_accounts: maxAccounts,
+    accounts_used: used,
+  };
+  if (includeScript) result.script = entry.script || "";
+  return result;
 }
 
 async function listKeys() {
@@ -381,92 +516,148 @@ async function deleteKey(value) {
   });
 }
 
-async function validateKey(rawKey, accountName) {
+async function validateKey(rawKey, accountName, userId, options = {}) {
   const key = normalizeKey(rawKey);
   if (!key) return { valid: false, reason: "missing", message: "Thiếu key." };
+
+  const target = getStore();
+  const includeScript = Boolean(options.includeScript);
+  let data = await target.load();
+  let entry = (data.keys || {})[key];
+  if (!entry || typeof entry !== "object") {
+    return { valid: false, reason: "invalid", message: "Key không tồn tại." };
+  }
+  let problem = entryProblem(entry);
+  if (problem) return problem;
+
+  const maxAccounts = entryMaxAccounts(entry);
+  let accounts = normalizeAccountsInPlace(entry);
+  if (maxAccounts <= 0) {
+    return validResult(key, entry, maxAccounts, accounts.length, includeScript);
+  }
+
+  const identity = parseAccountIdentity(accountName, userId);
+  if (!identity.ok) {
+    return { valid: false, reason: identity.reason, message: identity.message };
+  }
+  if (accounts.some((item) => accountMatches(item, identity))) {
+    return validResult(key, entry, maxAccounts, accounts.length, includeScript);
+  }
+
+  // Chỉ khóa khi thật sự cần bind account mới.
   return withDataLock(async () => {
-    const target = getStore();
-    const data = await target.load();
-    const entry = (data.keys || {})[key];
+    data = await target.load();
+    entry = (data.keys || {})[key];
     if (!entry || typeof entry !== "object") {
       return { valid: false, reason: "invalid", message: "Key không tồn tại." };
     }
-    const status = entryStatus(entry);
-    if (status === "revoked") {
-      return { valid: false, reason: "revoked", message: "Key đã bị thu hồi." };
-    }
-    if (status === "expired") {
-      return { valid: false, reason: "expired", message: "Key đã hết hạn." };
-    }
-
-    const maxAccounts = entryMaxAccounts(entry);
-    if (!Array.isArray(entry.accounts)) entry.accounts = [];
-
-    if (maxAccounts > 0) {
-      const account = String(accountName || "").trim();
-      if (!account) {
+    problem = entryProblem(entry);
+    if (problem) return problem;
+    const max = entryMaxAccounts(entry);
+    accounts = normalizeAccountsInPlace(entry);
+    if (max > 0) {
+      if (accounts.some((item) => accountMatches(item, identity))) {
+        return validResult(key, entry, max, accounts.length, includeScript);
+      }
+      if (accounts.length >= max) {
         return {
           valid: false,
-          reason: "account_required",
-          message: "Cần gửi tên account Roblox (account).",
+          reason: "account_limit",
+          message: `Key đã đủ ${max} account.`,
         };
       }
-      const alreadyBound = entry.accounts.some(
-        (item) => String(item).toLowerCase() === account.toLowerCase(),
-      );
-      if (!alreadyBound) {
-        if (entry.accounts.length >= maxAccounts) {
-          return {
-            valid: false,
-            reason: "account_limit",
-            message: `Key đã đủ ${maxAccounts} account.`,
-          };
-        }
-        entry.accounts.push(account);
-        entry.updated_at = nowTs();
-        await target.save(data);
-      }
+      accounts.push({ name: identity.name, user_id: identity.userId, first_used: nowTs() });
+      entry.updated_at = nowTs();
+      await target.save(data);
     }
-
-    return {
-      valid: true,
-      status: "active",
-      key,
-      script: entry.script || "",
-      expires_at: entry.expires_at ?? null,
-      max_accounts: maxAccounts,
-      accounts_used: entry.accounts.length,
-    };
+    return validResult(key, entry, max, accounts.length, includeScript);
   });
+}
+
+async function checkKey(rawKey, accountName, userId) {
+  const key = normalizeKey(rawKey);
+  if (!key) return { valid: false, reason: "missing", message: "Thiếu key." };
+  const data = await getStore().load();
+  const entry = (data.keys || {})[key];
+  if (!entry || typeof entry !== "object") {
+    return { valid: false, reason: "invalid", message: "Key không tồn tại." };
+  }
+  const problem = entryProblem(entry);
+  if (problem) return problem;
+
+  const maxAccounts = entryMaxAccounts(entry);
+  const accounts = normalizeAccountsInPlace(entry);
+  if (maxAccounts <= 0) {
+    return validResult(key, entry, maxAccounts, accounts.length, false);
+  }
+  if (!String(accountName || "").trim()) {
+    return { valid: false, reason: "account_required", message: "Key này cần account Roblox." };
+  }
+  const identity = parseAccountIdentity(accountName, userId);
+  if (!identity.ok) {
+    return { valid: false, reason: identity.reason, message: identity.message };
+  }
+  if (accounts.some((item) => accountMatches(item, identity))) {
+    return validResult(key, entry, maxAccounts, accounts.length, false);
+  }
+  if (accounts.length < maxAccounts) {
+    return {
+      ...validResult(key, entry, maxAccounts, accounts.length, false),
+      can_bind: true,
+    };
+  }
+  return { valid: false, reason: "account_limit", message: `Key đã đủ ${maxAccounts} account.` };
 }
 
 // ---------------------------------------------------------------------------
 // Loader generator
 // ---------------------------------------------------------------------------
 
-function luaString(value) {
-  return JSON.stringify(String(value));
+function normalizeApiUrl(value) {
+  const apiUrl = String(value || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^\s"']+$/.test(apiUrl)) {
+    throw new ApiError(400, "API URL không hợp lệ.");
+  }
+  const isLocal = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(apiUrl);
+  if (apiUrl.startsWith("http://") && !isLocal && !ALLOW_INSECURE_HTTP) {
+    throw new ApiError(400, "API URL phải dùng HTTPS (trừ localhost khi dev).");
+  }
+  return apiUrl;
 }
 
-function luaLongString(value) {
-  const text = String(value);
-  let level = 0;
-  while (text.includes(`]${"=".repeat(level)}]`)) level += 1;
-  const equals = "=".repeat(level);
-  return `[${equals}[\n${text}]${equals}]`;
-}
-
-async function buildLoader(script, apiUrl) {
+async function buildLoader(apiUrl) {
   const template = await fsp.readFile(path.join(BASE_DIR, "keysystem.lua"), "utf8");
-  let loader = template.replace(
+  return template.replace(
     /^local API_URL = .*$/m,
     () => `local API_URL = ${luaString(apiUrl)}`,
   );
-  loader = loader.replace(
-    /^local EMBEDDED_SCRIPT = .*$/m,
-    () => `local EMBEDDED_SCRIPT = ${luaLongString(script)}`,
-  );
-  return loader;
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting
+// ---------------------------------------------------------------------------
+
+const rateBuckets = new Map();
+
+function rateLimit(ip, capacity = RATE_LIMIT_BURST, refillPerSec = RATE_LIMIT_PER_MIN / 60) {
+  const now = Date.now();
+  let bucket = rateBuckets.get(ip);
+  if (!bucket) {
+    bucket = { tokens: capacity, last: now };
+    rateBuckets.set(ip, bucket);
+  }
+  const elapsed = (now - bucket.last) / 1000;
+  bucket.tokens = Math.min(capacity, bucket.tokens + elapsed * refillPerSec);
+  bucket.last = now;
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
+
+function enforceRateLimit(req) {
+  if (!rateLimit(clientIp(req))) {
+    throw new ApiError(429, "Quá nhiều request. Thử lại sau.");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,8 +666,9 @@ async function buildLoader(script, apiUrl) {
 
 const sessions = new Map();
 const loginFailures = new Map();
-const LOGIN_MAX_FAILS = 5;
-const LOGIN_LOCK_SECONDS = 60;
+let globalFailureWindowStart = 0;
+let globalFailureCount = 0;
+let globalLockUntil = 0;
 
 function createSession() {
   const token = crypto.randomBytes(32).toString("base64url");
@@ -502,25 +694,85 @@ function safeEqual(a, b) {
 }
 
 function clientIp(req) {
-  const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  return forwarded || req.socket.remoteAddress || "unknown";
+  if (TRUST_PROXY) {
+    const forwarded = String(req.headers["x-forwarded-for"] || "")
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (forwarded.length) return forwarded[forwarded.length - 1];
+  }
+  return req.socket.remoteAddress || "unknown";
 }
 
-function loginRetryAfter(ip) {
-  const item = loginFailures.get(ip);
+function clientFingerprint(req) {
+  const raw = String(req.headers["x-client-fingerprint"] || "").trim();
+  return /^[A-Za-z0-9_-]{8,128}$/.test(raw) ? raw : "unknown";
+}
+
+function loginThrottleKey(req) {
+  return `${clientIp(req)}|${clientFingerprint(req)}`;
+}
+
+function loginRetryAfter(throttleKey) {
+  const item = loginFailures.get(throttleKey);
   if (!item) return 0;
   const remaining = Math.ceil((item.lockedUntil - Date.now()) / 1000);
   if (remaining > 0) return remaining;
-  if (item.lockedUntil) loginFailures.delete(ip);
+  if (item.lockedUntil) loginFailures.delete(throttleKey);
   return 0;
 }
 
-function registerLoginFailure(ip) {
-  const item = loginFailures.get(ip) || { count: 0, lockedUntil: 0 };
-  item.count += 1;
-  if (item.count >= LOGIN_MAX_FAILS) item.lockedUntil = Date.now() + LOGIN_LOCK_SECONDS * 1000;
-  loginFailures.set(ip, item);
+function registerGlobalFailure() {
+  const now = Date.now();
+  if (now - globalFailureWindowStart > 10 * 60 * 1000) {
+    globalFailureWindowStart = now;
+    globalFailureCount = 0;
+  }
+  globalFailureCount += 1;
+  if (globalFailureCount >= GLOBAL_MAX_FAILS) {
+    globalLockUntil = now + GLOBAL_LOCK_SECONDS * 1000;
+  }
 }
+
+function registerLoginFailure(throttleKey) {
+  const item = loginFailures.get(throttleKey) || { count: 0, lockedUntil: 0, lastAt: 0 };
+  item.count += 1;
+  item.lastAt = Date.now();
+  if (item.count >= LOGIN_MAX_FAILS) {
+    item.lockedUntil = Date.now() + LOGIN_LOCK_SECONDS * 1000;
+    item.count = 0;
+  }
+  loginFailures.set(throttleKey, item);
+  registerGlobalFailure();
+  if (loginFailures.size > LOGIN_MAP_MAX) {
+    let oldestKey = null;
+    let oldestAt = Infinity;
+    for (const [key, value] of loginFailures) {
+      if ((value.lastAt || 0) < oldestAt) {
+        oldestAt = value.lastAt || 0;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey) loginFailures.delete(oldestKey);
+  }
+}
+
+// Dọn Map định kỳ để không phình vô hạn.
+const cleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [key, item] of rateBuckets) {
+    if (now - item.last > 10 * 60 * 1000) rateBuckets.delete(key);
+  }
+  for (const [key, item] of loginFailures) {
+    if (item.lockedUntil < now && now - (item.lastAt || 0) > 60 * 60 * 1000) {
+      loginFailures.delete(key);
+    }
+  }
+  for (const [token, expires] of sessions) {
+    if (expires < now) sessions.delete(token);
+  }
+}, 60 * 1000);
+cleanupTimer.unref();
 
 // ---------------------------------------------------------------------------
 // HTTP
@@ -533,6 +785,24 @@ const STATIC_ROUTES = {
   "/admin.html": "admin.html",
 };
 
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  "Strict-Transport-Security": "max-age=31536000",
+  "Content-Security-Policy": [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  ].join("; "),
+};
+
 function luaEscape(text) {
   return String(text)
     .replace(/\\/g, "\\\\")
@@ -541,18 +811,24 @@ function luaEscape(text) {
     .replace(/\n/g, " ");
 }
 
-function sendRaw(res, status, body, contentType) {
+function sendRaw(res, status, body, contentType, headOnly = false) {
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": contentType,
     "Content-Length": body.length,
     "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
   });
-  res.end(body);
+  res.end(headOnly ? undefined : body);
 }
 
-function sendJson(res, payload, status = 200) {
-  sendRaw(res, status, Buffer.from(JSON.stringify(payload), "utf8"), "application/json; charset=utf-8");
+function sendJson(res, payload, status = 200, headOnly = false) {
+  sendRaw(
+    res,
+    status,
+    Buffer.from(JSON.stringify(payload), "utf8"),
+    "application/json; charset=utf-8",
+    headOnly,
+  );
 }
 
 async function readBody(req) {
@@ -582,30 +858,60 @@ async function readBody(req) {
   return data;
 }
 
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || "").split(";")) {
+    const index = part.indexOf("=");
+    if (index > -1) out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return out;
+}
+
+function isHttps(req) {
+  if (req.socket.encrypted) return true;
+  if (TRUST_PROXY) {
+    return String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim() === "https";
+  }
+  return false;
+}
+
+function sessionCookie(req, token, maxAgeSeconds) {
+  const parts = [
+    `aks_session=${token}`,
+    "HttpOnly",
+    "SameSite=Strict",
+    "Path=/",
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isHttps(req)) parts.push("Secure");
+  return parts.join("; ");
+}
+
 function adminToken(req) {
   let token = String(req.headers["x-admin-token"] || "");
   if (!token) {
     const auth = String(req.headers.authorization || "");
     if (auth.toLowerCase().startsWith("bearer ")) token = auth.slice(7).trim();
   }
+  if (!token) token = parseCookies(req).aks_session || "";
   if (!sessionValid(token)) {
     throw new ApiError(401, "Phiên đăng nhập không hợp lệ hoặc đã hết hạn.");
   }
   return token;
 }
 
-async function serveStatic(res, name) {
+async function serveStatic(res, name, headOnly = false) {
   let body;
   try {
     body = await fsp.readFile(path.join(STATIC_DIR, name));
   } catch {
     throw new ApiError(404, "Không tìm thấy file.");
   }
-  sendRaw(res, 200, body, "text/html; charset=utf-8");
+  sendRaw(res, 200, body, "text/html; charset=utf-8", headOnly);
 }
 
-async function serveScript(res, rawKey, accountName) {
-  const result = await validateKey(rawKey, accountName);
+async function serveScript(res, rawKey, accountName, userId) {
+  const result = await validateKey(rawKey, accountName, userId, { includeScript: true });
   const script = result.valid
     ? result.script || "-- Key hợp lệ nhưng chưa có script được gán."
     : `error("[Async Key System] ${luaEscape(result.message || "Key không hợp lệ.")}")`;
@@ -613,17 +919,36 @@ async function serveScript(res, rawKey, accountName) {
 }
 
 async function adminLogin(req, res) {
-  const ip = clientIp(req);
-  const retry = loginRetryAfter(ip);
+  const throttleKey = loginThrottleKey(req);
+  const retry = Math.max(
+    loginRetryAfter(throttleKey),
+    Math.ceil((globalLockUntil - Date.now()) / 1000),
+  );
   if (retry > 0) throw new ApiError(429, `Thử quá nhiều lần. Đợi ${retry} giây.`);
+
   const body = await readBody(req);
+  const elapsed = Number(body.elapsed_ms);
+  if (Number.isFinite(elapsed) && elapsed < LOGIN_MIN_ELAPSED_MS) {
+    registerLoginFailure(throttleKey);
+    throw new ApiError(429, "Thao tác quá nhanh. Đợi 1 giây rồi thử lại.");
+  }
   if (!safeEqual(body.password || "", ADMIN_PASSWORD)) {
-    registerLoginFailure(ip);
+    registerLoginFailure(throttleKey);
     throw new ApiError(401, "Sai mật khẩu admin.");
   }
-  loginFailures.delete(ip);
+  loginFailures.delete(throttleKey);
   const token = createSession();
+  res.setHeader("Set-Cookie", sessionCookie(req, token, SESSION_TTL));
   sendJson(res, { ok: true, token, expires_in: SESSION_TTL });
+}
+
+function optionsResponse(res) {
+  res.writeHead(204, {
+    ...SECURITY_HEADERS,
+    Allow: "GET, HEAD, POST, OPTIONS",
+    "Content-Length": 0,
+  });
+  res.end();
 }
 
 async function route(req, res) {
@@ -631,22 +956,34 @@ async function route(req, res) {
   const pathname = url.pathname;
   const method = req.method || "GET";
 
-  if (method === "GET") {
-    if (pathname in STATIC_ROUTES) return serveStatic(res, STATIC_ROUTES[pathname]);
+  if (method === "OPTIONS") return optionsResponse(res);
+
+  const headOnly = method === "HEAD";
+  if (method === "GET" || headOnly) {
+    if (pathname in STATIC_ROUTES) return serveStatic(res, STATIC_ROUTES[pathname], headOnly);
     if (pathname === "/api/health") {
-      return sendJson(res, {
-        ok: true,
-        service: "async-key-system",
-        storage: getStore().mode,
-        time: nowTs(),
-      });
+      return sendJson(res, { ok: true, service: "async-key-system", time: nowTs() }, 200, headOnly);
     }
-    if (pathname === "/api/validate" || pathname === "/api/check") {
+    if (pathname === "/api/validate" || pathname === "/api/check" || pathname === "/api/script") {
+      enforceRateLimit(req);
+    }
+    if (pathname === "/api/validate") {
       return sendJson(
         res,
         await validateKey(
           url.searchParams.get("key") || "",
           url.searchParams.get("account") || "",
+          url.searchParams.get("user_id") || "",
+        ),
+      );
+    }
+    if (pathname === "/api/check") {
+      return sendJson(
+        res,
+        await checkKey(
+          url.searchParams.get("key") || "",
+          url.searchParams.get("account") || "",
+          url.searchParams.get("user_id") || "",
         ),
       );
     }
@@ -655,24 +992,41 @@ async function route(req, res) {
         res,
         url.searchParams.get("key") || "",
         url.searchParams.get("account") || "",
+        url.searchParams.get("user_id") || "",
       );
     }
     if (pathname === "/api/admin/keys") {
       adminToken(req);
-      return sendJson(res, { ok: true, keys: await listKeys() });
+      return sendJson(res, {
+        ok: true,
+        storage: getStore().mode,
+        keys: await listKeys(),
+      });
     }
     throw new ApiError(404, "Không tìm thấy đường dẫn.");
   }
 
   if (method === "POST") {
-    if (pathname === "/api/validate" || pathname === "/api/check") {
+    if (pathname === "/api/validate" || pathname === "/api/check" || pathname === "/api/script") {
+      enforceRateLimit(req);
+    }
+    if (pathname === "/api/validate") {
       const body = await readBody(req);
-      return sendJson(res, await validateKey(body.key, body.account));
+      return sendJson(res, await validateKey(body.key, body.account, body.user_id));
+    }
+    if (pathname === "/api/check") {
+      const body = await readBody(req);
+      return sendJson(res, await checkKey(body.key, body.account, body.user_id));
+    }
+    if (pathname === "/api/script") {
+      const body = await readBody(req);
+      return serveScript(res, body.key, body.account, body.user_id);
     }
     if (pathname === "/api/admin/login") return adminLogin(req, res);
     if (pathname === "/api/admin/logout") {
       const token = adminToken(req);
       sessions.delete(token);
+      res.setHeader("Set-Cookie", "aks_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
       return sendJson(res, { ok: true });
     }
     if (pathname === "/api/admin/keys") {
@@ -702,16 +1056,8 @@ async function route(req, res) {
     if (pathname === "/api/admin/loader") {
       adminToken(req);
       const body = await readBody(req);
-      const script = String(body.script ?? "");
-      if (!script.trim()) throw new ApiError(400, "Chưa nhập script gốc.");
-      if (Buffer.byteLength(script, "utf8") > MAX_SCRIPT_BYTES) {
-        throw new ApiError(413, "Script quá lớn.");
-      }
-      const apiUrl = String(body.api_url || "").trim().replace(/\/+$/, "");
-      if (!/^https?:\/\/[^\s"']+$/.test(apiUrl)) {
-        throw new ApiError(400, "API URL không hợp lệ.");
-      }
-      return sendJson(res, { ok: true, loader: await buildLoader(script, apiUrl) });
+      const apiUrl = normalizeApiUrl(body.api_url);
+      return sendJson(res, { ok: true, loader: await buildLoader(apiUrl) });
     }
     throw new ApiError(404, "Không tìm thấy đường dẫn.");
   }
@@ -730,6 +1076,11 @@ function createServer() {
         sendJson(res, { ok: false, error: err.message }, err.status);
         return;
       }
+      if (err instanceof StorageError) {
+        console.error("[keysystem] storage error:", err.message);
+        sendJson(res, { ok: false, error: err.message }, 500);
+        return;
+      }
       console.error("[keysystem] error:", err);
       sendJson(res, { ok: false, error: "Lỗi máy chủ." }, 500);
     });
@@ -743,7 +1094,26 @@ function main() {
     if (ADMIN_PASSWORD === "11082012") {
       console.error("[keysystem] CẢNH BÁO: đang dùng mật khẩu admin mặc định. Đặt ADMIN_PASSWORD khi deploy.");
     }
+    if (!TRUST_PROXY) {
+      console.log("[keysystem] TRUST_PROXY=0: dùng socket IP. Bật TRUST_PROXY=1 khi chạy sau proxy.");
+    }
   });
+
+  let stopping = false;
+  const shutdown = (signal) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`[keysystem] ${signal}: đợi request đang chạy rồi thoát...`);
+    server.close();
+    const timeout = setTimeout(() => process.exit(1), 15000);
+    timeout.unref();
+    dataQueue.finally(() => {
+      clearTimeout(timeout);
+      process.exit(0);
+    });
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 if (require.main === module) main();
@@ -754,10 +1124,13 @@ module.exports = {
   setStore,
   LocalStorage,
   GistStorage,
+  StorageError,
   generateKey,
   normalizeScript,
+  normalizeApiUrl,
   entryStatus,
+  rateLimit,
+  clientIp,
   buildLoader,
-  luaLongString,
   ApiError,
 };

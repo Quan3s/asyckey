@@ -1,17 +1,15 @@
 --[[
     Async Key System - Roblox Loader
     ---------------------------------
-    Sửa API_URL bên dưới thành URL server keysystem của bạn.
+    Sửa API_URL bên dưới thành URL server keysystem của bạn (khuyến nghị HTTPS).
 
-    EMBEDDED_SCRIPT:
-      - nil: sau khi key hợp lệ, loader tải script gắn với key từ API.
-      - có nội dung: chạy script đó sau khi key hợp lệ (do admin panel sinh ra).
+    Loader gửi key + account Roblox lên server để xác minh, sau đó tải script
+    đã gán cho key từ /api/script và chạy bằng loadstring.
 
-    Yêu cầu: executor hỗ trợ loadstring + game:HttpGet.
+    Yêu cầu: executor hỗ trợ loadstring + game:HttpGet (hoặc game:HttpPost).
 ]]
 
 local API_URL = "https://your-app.up.railway.app"
-local EMBEDDED_SCRIPT = nil
 
 -- ===========================================================================
 -- Services
@@ -24,14 +22,22 @@ local TweenService = game:GetService("TweenService")
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 local accountName = player.Name
+local accountId = player.UserId
+local KEY_FILE = "async_keysystem_key.txt"
 
 local existing = playerGui:FindFirstChild("AsyncKeySystem")
 if existing then
     existing:Destroy()
 end
 
+if API_URL:sub(1, 7) ~= "https://"
+    and not API_URL:match("^http://localhost")
+    and not API_URL:match("^http://127%.0%.0%.1") then
+    warn("[Async Key System] API_URL nên dùng HTTPS để tránh bị đánh cắp key/script.")
+end
+
 -- ===========================================================================
--- Palette + helpers
+-- Helpers
 -- ===========================================================================
 local C = {
     panel = Color3.fromRGB(17, 19, 28),
@@ -77,15 +83,89 @@ local function label(props, parent)
     return new("TextLabel", props, parent)
 end
 
-local function setStatus(text, color)
-    status.Text = text
-    status.TextColor3 = color or C.muted
-end
-
 local function urlEncode(text)
     return (tostring(text):gsub("([^%w%-%._~])", function(char)
         return string.format("%%%02X", string.byte(char))
     end))
+end
+
+-- ===========================================================================
+-- Key đã lưu (nếu executor hỗ trợ file)
+-- ===========================================================================
+local function readSavedKey()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then
+        return ""
+    end
+    local ok, exists = pcall(isfile, KEY_FILE)
+    if not ok or not exists then
+        return ""
+    end
+    local readOk, content = pcall(readfile, KEY_FILE)
+    if readOk and type(content) == "string" then
+        return content:gsub("%s+", "")
+    end
+    return ""
+end
+
+local function saveKey(key)
+    if type(writefile) == "function" then
+        pcall(writefile, KEY_FILE, key)
+    end
+end
+
+-- ===========================================================================
+-- Networking (POST trước, fallback GET để không lộ key trên URL nếu được)
+-- ===========================================================================
+local accountQuery = "account=" .. urlEncode(accountName) .. "&user_id=" .. tostring(accountId)
+
+local function httpPost(path, payload)
+    if type(game.HttpPost) ~= "function" then
+        return nil
+    end
+    local ok, body = pcall(game.HttpPost, game, API_URL .. path, HttpService:JSONEncode(payload))
+    if ok and type(body) == "string" and body ~= "" then
+        return body
+    end
+    return nil
+end
+
+local function httpGet(path, query)
+    local url = API_URL .. path
+    if query and query ~= "" then
+        url = url .. "?" .. query
+    end
+    local ok, body = pcall(game.HttpGet, game, url)
+    if ok and type(body) == "string" then
+        return body
+    end
+    return nil
+end
+
+local function validateKey(key)
+    local payload = { key = key, account = accountName, user_id = accountId }
+    local body = httpPost("/api/validate", payload)
+    if not body then
+        body = httpGet("/api/validate", "key=" .. urlEncode(key) .. "&" .. accountQuery)
+    end
+    if not body then
+        return nil, "Không kết nối được server keysystem."
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(body)
+    end)
+    if not ok or type(data) ~= "table" then
+        return nil, "Server trả về dữ liệu không hợp lệ."
+    end
+    return data
+end
+
+local function fetchScript(key)
+    local payload = { key = key, account = accountName, user_id = accountId }
+    local body = httpPost("/api/script", payload)
+    if not body then
+        body = httpGet("/api/script", "key=" .. urlEncode(key) .. "&" .. accountQuery)
+    end
+    return body
 end
 
 -- ===========================================================================
@@ -194,21 +274,24 @@ label({
 }, header)
 
 -- Drag (chuột + cảm ứng) ----------------------------------------------------
+local closed = false
+local connections = {}
+
 do
     local dragging = false
     local dragStart
     local startPos
 
-    header.InputBegan:Connect(function(input)
+    table.insert(connections, header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             dragStart = input.Position
             startPos = panel.Position
         end
-    end)
+    end))
 
-    UserInputService.InputChanged:Connect(function(input)
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
         if not dragging then
             return
         end
@@ -220,14 +303,14 @@ do
                 startPos.Y.Scale, startPos.Y.Offset + delta.Y
             )
         end
-    end)
+    end))
 
-    UserInputService.InputEnded:Connect(function(input)
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
-    end)
+    end))
 end
 
 -- Key input -----------------------------------------------------------------
@@ -249,7 +332,7 @@ local keyBox = new("TextBox", {
     Font = Enum.Font.GothamMedium,
     PlaceholderText = "ASYNCTAS-XXXXXXX-XXXXXXXXX-YYYYYYY",
     PlaceholderColor3 = Color3.fromRGB(86, 91, 114),
-    Text = "",
+    Text = readSavedKey(),
     TextColor3 = C.text,
     TextSize = 13,
     TextXAlignment = Enum.TextXAlignment.Left,
@@ -273,6 +356,12 @@ local status = label({
     TextXAlignment = Enum.TextXAlignment.Left,
     TextYAlignment = Enum.TextYAlignment.Top,
 }, panel)
+
+-- status phải tồn tại trước khi setStatus được gọi.
+local function setStatus(text, color)
+    status.Text = text
+    status.TextColor3 = color or C.muted
+end
 
 -- Buttons -------------------------------------------------------------------
 local verifyBtn = new("TextButton", {
@@ -325,20 +414,23 @@ label({
 -- ===========================================================================
 -- Verify + load
 -- ===========================================================================
-local closed = false
-
 local function closeGui()
     if closed then
         return
     end
     closed = true
+    for _, connection in ipairs(connections) do
+        if connection.Connected then
+            connection:Disconnect()
+        end
+    end
     gui:Destroy()
 end
 
 local busy = false
 
 local function verify()
-    if busy then
+    if busy or closed then
         return
     end
 
@@ -358,32 +450,17 @@ local function verify()
     setStatus("Đang kiểm tra key...", C.muted)
 
     task.spawn(function()
-        local ok, body = pcall(
-            game.HttpGet,
-            game,
-            API_URL .. "/api/validate?key=" .. urlEncode(key) .. "&account=" .. urlEncode(accountName)
-        )
+        local data, err = validateKey(key)
 
-        local data
-        if ok then
-            local decodeOk, decoded = pcall(function()
-                return HttpService:JSONDecode(body)
-            end)
-            if decodeOk then
-                data = decoded
-            end
+        if closed then
+            return
         end
-
         busy = false
         verifyBtn.Text = "XÁC MINH KEY"
         verifyBtn.AutoButtonColor = true
 
         if not data then
-            if ok then
-                setStatus("Server trả về dữ liệu không hợp lệ.", C.red)
-            else
-                setStatus("Không kết nối được server keysystem.", C.red)
-            end
+            setStatus(err or "Lỗi kết nối.", C.red)
             return
         end
         if not data.valid then
@@ -392,11 +469,22 @@ local function verify()
         end
 
         setStatus("Key hợp lệ! Đang tải script...", C.green)
+        saveKey(key)
         task.wait(0.35)
+        if closed then
+            return
+        end
 
-        local scriptText = EMBEDDED_SCRIPT or data.script
+        local scriptText = fetchScript(key)
+        if closed then
+            return
+        end
         if type(scriptText) ~= "string" or scriptText == "" then
-            setStatus("Key hợp lệ nhưng chưa có script được gán.", C.amber)
+            setStatus("Không tải được script từ server.", C.red)
+            return
+        end
+        if scriptText:match("^error%(") then
+            setStatus("Key không còn hợp lệ. Thử lại.", C.red)
             return
         end
 
@@ -415,7 +503,9 @@ local function verify()
 end
 
 verifyBtn.MouseButton1Click:Connect(verify)
-cancelBtn.MouseButton1Click:Connect(closeGui)
+cancelBtn.MouseButton1Click:Connect(function()
+    closeGui()
+end)
 keyBox.FocusLost:Connect(function(enterPressed)
     if enterPressed then
         verify()

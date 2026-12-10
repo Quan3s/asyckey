@@ -1,5 +1,8 @@
 "use strict";
 
+process.env.RATE_LIMIT_BURST = "1000";
+process.env.RATE_LIMIT_PER_MIN = "1000";
+
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -12,6 +15,10 @@ const {
   setStore,
   LocalStorage,
   GistStorage,
+  normalizeScript,
+  normalizeApiUrl,
+  clientIp,
+  rateLimit,
 } = require("../server.js");
 
 const ADMIN_PASSWORD = "11082012";
@@ -35,7 +42,7 @@ after(async () => {
 });
 
 async function request(pathname, options = {}) {
-  const { method = "GET", body, token } = options;
+  const { method = "GET", body, token, fingerprint } = options;
   const headers = {};
   let payload;
   if (body !== undefined) {
@@ -43,6 +50,7 @@ async function request(pathname, options = {}) {
     payload = JSON.stringify(body);
   }
   if (token) headers["X-Admin-Token"] = token;
+  if (fingerprint) headers["X-Client-Fingerprint"] = fingerprint;
   const res = await fetch(base + pathname, { method, headers, body: payload });
   const text = await res.text();
   let data;
@@ -51,7 +59,7 @@ async function request(pathname, options = {}) {
   } catch {
     data = text;
   }
-  return { status: res.status, data };
+  return { status: res.status, data, headers: res.headers };
 }
 
 async function login() {
@@ -63,20 +71,61 @@ async function login() {
   return data.token;
 }
 
-test("health", async () => {
+async function createKey(token, body = {}) {
+  const { status, data } = await request("/api/admin/keys", {
+    method: "POST",
+    token,
+    body: { duration: -1, script: "print('x')", ...body },
+  });
+  assert.equal(status, 200, data);
+  return data.entry;
+}
+
+test("health không lộ chế độ lưu trữ", async () => {
   const { status, data } = await request("/api/health");
   assert.equal(status, 200);
   assert.equal(data.ok, true);
-  assert.equal(data.storage, "local");
+  assert.equal(data.storage, undefined);
 });
 
-test("login sai và đúng mật khẩu", async () => {
+test("security headers cho HTML", async () => {
+  const res = await fetch(base + "/");
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.match(res.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("HEAD và OPTIONS", async () => {
+  const head = await fetch(base + "/api/health", { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  const options = await fetch(base + "/api/health", { method: "OPTIONS" });
+  assert.equal(options.status, 204);
+});
+
+test("login sai và đúng mật khẩu, cookie phiên", async () => {
   const bad = await request("/api/admin/login", { method: "POST", body: { password: "wrong" } });
   assert.equal(bad.status, 401);
-  const token = await login();
-  const list = await request("/api/admin/keys", { token });
+
+  const res = await fetch(base + "/api/admin/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: ADMIN_PASSWORD, elapsed_ms: 1500 }),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.ok(body.token);
+  const cookie = res.headers.get("set-cookie");
+  assert.match(cookie, /aks_session=/);
+  assert.match(cookie, /HttpOnly/);
+
+  const list = await fetch(base + "/api/admin/keys", {
+    headers: { Cookie: cookie.split(";")[0] },
+  });
   assert.equal(list.status, 200);
-  assert.ok(Array.isArray(list.data.keys));
+  const payload = await list.json();
+  assert.ok(Array.isArray(payload.keys));
+  assert.equal(payload.storage, "local");
 });
 
 test("admin API yêu cầu token", async () => {
@@ -86,13 +135,10 @@ test("admin API yêu cầu token", async () => {
 
 test("vòng đời key: tạo, xác minh, script, thu hồi, xóa", async () => {
   const token = await login();
-  const created = await request("/api/admin/keys", {
-    method: "POST",
-    token,
-    body: { duration: -1, note: "test", script: "https://example.com/raw.lua" },
+  const entry = await createKey(token, {
+    note: "test",
+    script: "https://example.com/raw.lua",
   });
-  assert.equal(created.status, 200);
-  const entry = created.data.entry;
   const key = entry.key;
   assert.match(key, /^ASYNCTAS-[A-Z2-9]{7}-[A-Z2-9]{9}-[A-Z2-9]{7}$/);
   assert.equal(entry.expires_at, null);
@@ -100,10 +146,17 @@ test("vòng đời key: tạo, xác minh, script, thu hồi, xóa", async () => 
 
   const valid = await request(`/api/validate?key=${encodeURIComponent(key)}`);
   assert.equal(valid.data.valid, true);
-  assert.equal(valid.data.script, entry.script);
+  assert.equal(valid.data.script, undefined, "validate không được trả script");
 
   const scriptRes = await fetch(`${base}/api/script?key=${encodeURIComponent(key)}`);
   assert.equal(await scriptRes.text(), entry.script);
+
+  const postScript = await fetch(`${base}/api/script`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key }),
+  });
+  assert.equal(await postScript.text(), entry.script);
 
   const updated = await request("/api/admin/keys/update", {
     method: "POST",
@@ -129,16 +182,10 @@ test("vòng đời key: tạo, xác minh, script, thu hồi, xóa", async () => 
 
 test("key có hạn sẽ hết hạn", async () => {
   const token = await login();
-  const created = await request("/api/admin/keys", {
-    method: "POST",
-    token,
-    body: { duration: 1, script: "print('1s')" },
-  });
-  assert.equal(created.status, 200);
-  assert.notEqual(created.data.entry.expires_at, null);
-  const key = created.data.entry.key;
+  const entry = await createKey(token, { duration: 1, script: "print('1s')" });
+  assert.notEqual(entry.expires_at, null);
   await new Promise((resolve) => setTimeout(resolve, 1200));
-  const { data } = await request(`/api/validate?key=${encodeURIComponent(key)}`);
+  const { data } = await request(`/api/validate?key=${encodeURIComponent(entry.key)}`);
   assert.equal(data.valid, false);
   assert.equal(data.reason, "expired");
 });
@@ -155,14 +202,8 @@ test("thời hạn không hợp lệ bị từ chối", async () => {
 
 test("giới hạn account thật theo tên Roblox", async () => {
   const token = await login();
-  const created = await request("/api/admin/keys", {
-    method: "POST",
-    token,
-    body: { duration: -1, script: "print('acc')", max_accounts: 1 },
-  });
-  assert.equal(created.status, 200);
-  const key = created.data.entry.key;
-  assert.equal(created.data.entry.max_accounts, 1);
+  const entry = await createKey(token, { max_accounts: 1 });
+  const key = entry.key;
 
   const missing = await request(`/api/validate?key=${encodeURIComponent(key)}`);
   assert.equal(missing.data.valid, false);
@@ -181,8 +222,8 @@ test("giới hạn account thật theo tên Roblox", async () => {
   assert.equal(second.data.reason, "account_limit");
 
   const list = await request("/api/admin/keys", { token });
-  const entry = list.data.keys.find((item) => item.key === key);
-  assert.deepEqual(entry.accounts, ["UserA"]);
+  const listed = list.data.keys.find((item) => item.key === key);
+  assert.deepEqual(listed.accounts.map((item) => item.name), ["UserA"]);
 
   const reset = await request("/api/admin/keys/update", {
     method: "POST",
@@ -196,42 +237,171 @@ test("giới hạn account thật theo tên Roblox", async () => {
   assert.equal(retry.data.valid, true);
 });
 
-test("tạo loader Luau từ script gốc", async () => {
+test("account sai định dạng bị từ chối", async () => {
   const token = await login();
-  const original = 'local API_URL = "https://inside.example"\nlocal s = [[abc]]\nprint("hello")\n';
+  const entry = await createKey(token, { max_accounts: 1 });
+  const key = entry.key;
+
+  for (const account of ["ab", "Bad-Name!", "x".repeat(8000)]) {
+    const { data } = await request(
+      `/api/validate?key=${encodeURIComponent(key)}&account=${encodeURIComponent(account)}`,
+    );
+    assert.equal(data.valid, false);
+    assert.equal(data.reason, "account_invalid");
+  }
+});
+
+test("bind theo user_id ổn định hơn tên account", async () => {
+  const token = await login();
+  const entry = await createKey(token, { max_accounts: 1 });
+  const key = entry.key;
+
+  const first = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&user_id=111`,
+  );
+  assert.equal(first.data.valid, true);
+
+  const wrongId = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=UserA&user_id=222`,
+  );
+  assert.equal(wrongId.data.valid, false);
+  assert.equal(wrongId.data.reason, "account_limit");
+
+  const sameIdOtherName = await request(
+    `/api/validate?key=${encodeURIComponent(key)}&account=Renamed&user_id=111`,
+  );
+  assert.equal(sameIdOtherName.data.valid, true);
+});
+
+test("/api/check chỉ đọc, không bind account", async () => {
+  const token = await login();
+  const entry = await createKey(token, { max_accounts: 1 });
+  const key = entry.key;
+
+  const noAccount = await request(`/api/check?key=${encodeURIComponent(key)}`);
+  assert.equal(noAccount.data.valid, false);
+  assert.equal(noAccount.data.reason, "account_required");
+
+  const canBind = await request(`/api/check?key=${encodeURIComponent(key)}&account=UserA`);
+  assert.equal(canBind.data.valid, true);
+  assert.equal(canBind.data.can_bind, true);
+
+  let list = await request("/api/admin/keys", { token });
+  let listed = list.data.keys.find((item) => item.key === key);
+  assert.deepEqual(listed.accounts, [], "check không được bind account");
+
+  await request(`/api/validate?key=${encodeURIComponent(key)}&account=UserA`);
+
+  const bound = await request(`/api/check?key=${encodeURIComponent(key)}&account=UserA`);
+  assert.equal(bound.data.valid, true);
+  assert.equal(bound.data.can_bind, undefined);
+
+  const full = await request(`/api/check?key=${encodeURIComponent(key)}&account=UserB`);
+  assert.equal(full.data.valid, false);
+  assert.equal(full.data.reason, "account_limit");
+
+  list = await request("/api/admin/keys", { token });
+  listed = list.data.keys.find((item) => item.key === key);
+  assert.deepEqual(listed.accounts.map((item) => item.name), ["UserA"]);
+});
+
+test("normalizeScript escape đúng URL có backslash", () => {
+  const url = "https://x.test/a\\";
+  assert.equal(normalizeScript(url), `loadstring(game:HttpGet(${JSON.stringify(url)}))()`);
+});
+
+test("normalizeApiUrl bắt buộc HTTPS trừ localhost", () => {
+  assert.equal(normalizeApiUrl("https://keys.example.com/"), "https://keys.example.com");
+  assert.equal(normalizeApiUrl("http://localhost:8080"), "http://localhost:8080");
+  assert.throws(() => normalizeApiUrl("http://evil.example.com"), /HTTPS/);
+  assert.throws(() => normalizeApiUrl("javascript:alert(1)"), /không hợp lệ/);
+});
+
+test("tạo loader Luau: chỉ API_URL, không nhúng script", async () => {
+  const token = await login();
   const generated = await request("/api/admin/loader", {
     method: "POST",
     token,
-    body: { script: original, api_url: "https://keys.example.com/" },
+    body: { api_url: "https://keys.example.com" },
   });
   assert.equal(generated.status, 200);
   const loader = generated.data.loader;
   assert.match(loader, /^local API_URL = "https:\/\/keys\.example\.com"$/m);
-  assert.match(loader, /^local EMBEDDED_SCRIPT = \[=\[$/m);
-  assert.ok(loader.includes(original));
-  assert.ok(!loader.includes("local EMBEDDED_SCRIPT = nil"));
-  assert.equal((loader.match(/^local API_URL = /gm) || []).length, 2);
+  assert.ok(!loader.includes("EMBEDDED_SCRIPT"));
+  assert.ok(!loader.includes("local EMBEDDED_SCRIPT"));
 
-  const badUrl = await request("/api/admin/loader", {
+  const insecure = await request("/api/admin/loader", {
     method: "POST",
     token,
-    body: { script: "print(1)", api_url: "javascript:alert(1)" },
+    body: { api_url: "http://evil.example.com" },
   });
-  assert.equal(badUrl.status, 400);
+  assert.equal(insecure.status, 400);
 
   const unauthenticated = await request("/api/admin/loader", {
     method: "POST",
-    body: { script: "print(1)", api_url: "https://x.test" },
+    body: { api_url: "https://x.test" },
   });
   assert.equal(unauthenticated.status, 401);
 });
 
-test("GistStorage đọc/ghi roundtrip", async () => {
-  let fileContent = '{"keys": {}}';
+test("clientIp bỏ qua X-Forwarded-For khi không tin proxy", () => {
+  assert.equal(
+    clientIp({
+      headers: { "x-forwarded-for": "1.2.3.4" },
+      socket: { remoteAddress: "127.0.0.1" },
+    }),
+    "127.0.0.1",
+  );
+});
+
+test("rate limiter theo IP", () => {
+  assert.equal(rateLimit("test-rate-ip", 2, 0), true);
+  assert.equal(rateLimit("test-rate-ip", 2, 0), true);
+  assert.equal(rateLimit("test-rate-ip", 2, 0), false);
+});
+
+test("login quá nhanh bị chặn", async () => {
+  const { status, data } = await request("/api/admin/login", {
+    method: "POST",
+    fingerprint: "fastfp1234",
+    body: { password: ADMIN_PASSWORD, elapsed_ms: 10 },
+  });
+  assert.equal(status, 429);
+  assert.match(data.error, /quá nhanh/i);
+});
+
+test("login sai 3 lần bị khóa 30 phút theo IP + fingerprint", async () => {
+  const fingerprint = "lockfp12345";
+  for (let i = 0; i < 3; i += 1) {
+    const { status } = await request("/api/admin/login", {
+      method: "POST",
+      fingerprint,
+      body: { password: "wrong", elapsed_ms: 1500 },
+    });
+    assert.equal(status, 401);
+  }
+  const locked = await request("/api/admin/login", {
+    method: "POST",
+    fingerprint,
+    body: { password: ADMIN_PASSWORD, elapsed_ms: 1500 },
+  });
+  assert.equal(locked.status, 429);
+  assert.match(locked.data.error, /Đợi/);
+});
+
+function startFakeGist(initialContent) {
+  const state = {
+    content: initialContent,
+    missingFile: false,
+    patches: [],
+  };
   const fake = http.createServer((req, res) => {
     if (req.method === "GET") {
+      const files = state.missingFile
+        ? {}
+        : { "keys.json": { content: state.content } };
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ files: { "keys.json": { content: fileContent } } }));
+      res.end(JSON.stringify({ files }));
       return;
     }
     if (req.method === "PATCH") {
@@ -239,7 +409,8 @@ test("GistStorage đọc/ghi roundtrip", async () => {
       req.on("data", (chunk) => chunks.push(chunk));
       req.on("end", () => {
         const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        fileContent = payload.files["keys.json"].content;
+        state.patches.push(payload);
+        state.content = payload.files["keys.json"].content;
         res.setHeader("Content-Type", "application/json");
         res.end('{"ok":true}');
       });
@@ -248,17 +419,58 @@ test("GistStorage đọc/ghi roundtrip", async () => {
     res.statusCode = 405;
     res.end();
   });
+  return new Promise((resolve) => {
+    fake.listen(0, "127.0.0.1", () => {
+      resolve({ fake, state, apiBase: `http://127.0.0.1:${fake.address().port}` });
+    });
+  });
+}
 
-  await new Promise((resolve) => fake.listen(0, "127.0.0.1", resolve));
+test("GistStorage roundtrip + backup trước khi ghi", async () => {
+  const { fake, state, apiBase } = await startFakeGist('{"keys": {}}');
   try {
-    const apiBase = `http://127.0.0.1:${fake.address().port}`;
     const gist = new GistStorage("token", "gist123", "keys.json", apiBase, 0);
     const data = await gist.load();
     assert.deepEqual(data, { keys: {} });
+    const before = state.content;
     data.keys["ASYNCTAS-AAAAAAA-BBBBBBBBB-CCCCCCC"] = { script: "x" };
     await gist.save(data);
+    assert.equal(state.patches.length, 1);
+    assert.equal(state.patches[0].files["keys.json.bak"].content, before);
     const again = await gist.load();
     assert.equal(again.keys["ASYNCTAS-AAAAAAA-BBBBBBBBB-CCCCCCC"].script, "x");
+  } finally {
+    await new Promise((resolve) => fake.close(resolve));
+  }
+});
+
+test("GistStorage không ghi đè khi JSON hỏng hoặc thiếu file", async () => {
+  const corrupt = await startFakeGist("{broken json");
+  try {
+    const gist = new GistStorage("token", "gist123", "keys.json", corrupt.apiBase, 0);
+    await assert.rejects(() => gist.load(), /JSON/);
+    assert.equal(corrupt.state.patches.length, 0);
+  } finally {
+    await new Promise((resolve) => corrupt.fake.close(resolve));
+  }
+
+  const missing = await startFakeGist('{"keys": {}}');
+  missing.state.missingFile = true;
+  try {
+    const gist = new GistStorage("token", "gist123", "keys.json", missing.apiBase, 0);
+    await assert.rejects(() => gist.load(), /không có file/);
+  } finally {
+    await new Promise((resolve) => missing.fake.close(resolve));
+  }
+});
+
+test("GistStorage phát hiện ghi đè từ tiến trình khác", async () => {
+  const { fake, state, apiBase } = await startFakeGist('{"keys": {}}');
+  try {
+    const gist = new GistStorage("token", "gist123", "keys.json", apiBase, 0);
+    await gist.load();
+    state.content = JSON.stringify({ keys: { OTHER: { script: "y" } } });
+    await assert.rejects(() => gist.save({ keys: {} }), /thay đổi/);
   } finally {
     await new Promise((resolve) => fake.close(resolve));
   }

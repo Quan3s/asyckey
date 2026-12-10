@@ -273,15 +273,13 @@
         <h2>Load keysystem · tạo loader có menu</h2>
       </div>
       <p class="hint" style="margin:0 0 16px">
-        Dán script gốc bạn muốn bảo vệ. Tool sẽ trả về một script Luau có menu nhập key
-        (drag được, chạy được trên PC lẫn mobile), chỉ load script gốc khi key hợp lệ.
+        Tạo loader Luau có menu nhập key (drag được, chạy được trên PC lẫn mobile, có nút Hủy).
+        Loader chỉ gọi API xác minh key và tải script đã gán cho key từ server.
       </p>
       <div class="loaderGrid">
         <div>
-          <label for="loaderApi">API URL</label>
+          <label for="loaderApi">API URL <span class="hint">(dùng HTTPS khi chạy thật)</span></label>
           <input id="loaderApi" placeholder="https://your-app.up.railway.app">
-          <label for="loaderScript">Script gốc</label>
-          <textarea id="loaderScript" rows="9" placeholder='print("hello")'></textarea>
           <div style="margin-top:14px">
             <button type="button" id="generateLoader">Tạo loader</button>
           </div>
@@ -337,15 +335,28 @@
 
 <script>
   const $ = (sel) => document.querySelector(sel);
-  let token = sessionStorage.getItem("aks_token") || "";
   let keys = [];
   let editingKey = null;
+  let loginShownAt = Date.now();
+
+  function clientFingerprint() {
+    let fp = localStorage.getItem("aks_fp");
+    if (!fp) {
+      const raw = crypto.randomUUID
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      fp = raw.replace(/[^A-Za-z0-9_-]/g, "");
+      localStorage.setItem("aks_fp", fp);
+    }
+    return fp;
+  }
+
+  const FINGERPRINT = clientFingerprint();
 
   async function api(path, options = {}) {
-    const { method = "GET", body, auth = true } = options;
-    const headers = {};
+    const { method = "GET", body } = options;
+    const headers = { "X-Client-Fingerprint": FINGERPRINT };
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    if (auth && token) headers["X-Admin-Token"] = token;
     const res = await fetch(path, {
       method,
       headers,
@@ -399,14 +410,18 @@
   $("#loginForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     $("#loginError").textContent = "";
+    if (Date.now() - loginShownAt < 1000) {
+      $("#loginError").textContent = "Đợi 1 giây rồi đăng nhập (chống bot).";
+      return;
+    }
     try {
-      const data = await api("/api/admin/login", {
+      await api("/api/admin/login", {
         method: "POST",
-        auth: false,
-        body: { password: $("#password").value },
+        body: {
+          password: $("#password").value,
+          elapsed_ms: Date.now() - loginShownAt,
+        },
       });
-      token = data.token;
-      sessionStorage.setItem("aks_token", token);
       showDashboard();
     } catch (err) {
       $("#loginError").textContent = err.message;
@@ -414,6 +429,7 @@
   });
 
   function showLogin() {
+    loginShownAt = Date.now();
     $("#loginView").classList.remove("hidden");
     $("#dashView").classList.add("hidden");
     $("#logoutBtn").classList.add("hidden");
@@ -424,28 +440,14 @@
     $("#dashView").classList.remove("hidden");
     $("#logoutBtn").classList.remove("hidden");
     if (!$("#loaderApi").value) $("#loaderApi").value = location.origin;
-    loadStorageInfo();
     await loadKeys();
   }
 
   $("#logoutBtn").addEventListener("click", async () => {
     try { await api("/api/admin/logout", { method: "POST" }); } catch (e) { /* ignore */ }
-    token = "";
-    sessionStorage.removeItem("aks_token");
     keys = [];
     showLogin();
   });
-
-  // ---- storage info ---------------------------------------------------
-  async function loadStorageInfo() {
-    try {
-      const res = await fetch("/api/health");
-      const data = await res.json();
-      $("#storageLine").textContent = data.storage === "gist"
-        ? "Lưu trữ: GitHub Gist ✓"
-        : "Lưu trữ: file local (cấu hình GITHUB_TOKEN + GIST_ID để dùng Gist)";
-    } catch (e) { /* ignore */ }
-  }
 
   // ---- create ---------------------------------------------------------
   function durationSeconds() {
@@ -495,11 +497,12 @@
     try {
       const data = await api("/api/admin/keys");
       keys = data.keys || [];
+      $("#storageLine").textContent = data.storage === "gist"
+        ? "Lưu trữ: GitHub Gist ✓"
+        : "Lưu trữ: file local (cấu hình GITHUB_TOKEN + GIST_ID để dùng Gist)";
       render();
     } catch (err) {
       if (err.status === 401) {
-        token = "";
-        sessionStorage.removeItem("aks_token");
         showLogin();
         $("#loginError").textContent = "Phiên đăng nhập đã hết hạn, đăng nhập lại.";
       } else {
@@ -536,7 +539,9 @@
       const accountText = item.max_accounts > 0
         ? `${item.accounts_used}/${item.max_accounts}`
         : `${item.accounts_used}/∞`;
-      const accountTitle = (item.accounts || []).join(", ");
+      const accountTitle = (item.accounts || [])
+        .map((a) => typeof a === "string" ? a : (a.user_id ? `${a.name} (${a.user_id})` : a.name))
+        .join(", ");
       return '<tr>' +
         '<td><div class="keycell">' + escapeHtml(item.key) + '</div></td>' +
         '<td><span class="pill ' + item.status + '">' + (statusLabel[item.status] || item.status) + '</span></td>' +
@@ -605,8 +610,11 @@
     $("#editResetAccounts").checked = false;
     const used = item.accounts_used || 0;
     const max = item.max_accounts > 0 ? item.max_accounts : "∞";
+    const names = (item.accounts || [])
+      .map((a) => typeof a === "string" ? a : (a.user_id ? `${a.name} (${a.user_id})` : a.name))
+      .join(", ");
     $("#editAccounts").textContent = (item.accounts || []).length
-      ? `Account đã bind (${used}/${max}): ${item.accounts.join(", ")}`
+      ? `Account đã bind (${used}/${max}): ${names}`
       : `Chưa có account nào được bind (tối đa ${max}).`;
     $("#editDialog").showModal();
   }
@@ -644,17 +652,10 @@
 
   // ---- loader generator ----------------------------------------------
   $("#generateLoader").addEventListener("click", async () => {
-    if (!$("#loaderScript").value.trim()) {
-      toast("Nhập script gốc trước");
-      return;
-    }
     try {
       const data = await api("/api/admin/loader", {
         method: "POST",
-        body: {
-          script: $("#loaderScript").value,
-          api_url: $("#loaderApi").value,
-        },
+        body: { api_url: $("#loaderApi").value },
       });
       $("#loaderOutput").value = data.loader;
       toast("Đã tạo loader");
@@ -678,11 +679,14 @@
   });
 
   // ---- boot -----------------------------------------------------------
-  if (token) {
-    showDashboard();
-  } else {
-    showLogin();
-  }
+  (async () => {
+    try {
+      await api("/api/admin/keys");
+      showDashboard();
+    } catch (e) {
+      showLogin();
+    }
+  })();
 </script>
 </body>
 </html>
