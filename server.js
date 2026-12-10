@@ -25,6 +25,7 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || "").trim();
 const GIST_ID = (process.env.GIST_ID || "").trim();
 const GIST_FILENAME = process.env.GIST_FILENAME || "keys.json";
+const GIST_DESCRIPTION = "async-key-system";
 const GITHUB_API = (process.env.GITHUB_API_BASE || "https://api.github.com").replace(/\/+$/, "");
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -91,6 +92,10 @@ class LocalStorage {
     return data;
   }
 
+  async ensureReady() {
+    // Local storage không cần khởi tạo gì thêm.
+  }
+
   async save(data) {
     const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
     try {
@@ -104,20 +109,21 @@ class LocalStorage {
 }
 
 class GistStorage {
-  constructor(token, gistId, filename = "keys.json", apiBase = GITHUB_API, cacheTtl = READ_CACHE_TTL) {
+  constructor(token, gistId, filename = "keys.json", apiBase = GITHUB_API, cacheTtl = READ_CACHE_TTL, idFile = null) {
     this.mode = "gist";
     this.token = token;
     this.gistId = gistId;
     this.filename = filename;
     this.apiBase = apiBase.replace(/\/+$/, "");
     this.cacheTtl = cacheTtl;
+    this.idFile = idFile;
     this.cache = null;
     this.cacheAt = 0;
     this.lastContent = null;
+    this.creating = null;
   }
 
-  async api(method, payload) {
-    if (!this.gistId) throw new StorageError("Thiếu GIST_ID.");
+  async request(pathname, method, payload) {
     const headers = {
       Authorization: `Bearer ${this.token}`,
       Accept: "application/vnd.github+json",
@@ -131,7 +137,7 @@ class GistStorage {
     }
     let response;
     try {
-      response = await fetch(`${this.apiBase}/gists/${this.gistId}`, options);
+      response = await fetch(`${this.apiBase}${pathname}`, options);
     } catch (err) {
       throw new StorageError(`Không kết nối được GitHub API: ${err.message}`);
     }
@@ -141,6 +147,79 @@ class GistStorage {
     }
     if (response.status === 204) return {};
     return response.json();
+  }
+
+  async api(method, payload) {
+    await this.ensureGist();
+    return this.request(`/gists/${this.gistId}`, method, payload);
+  }
+
+  async ensureGist() {
+    if (this.gistId) return;
+    if (this.creating) return this.creating;
+    this.creating = (async () => {
+      if (this.idFile) {
+        try {
+          const saved = (await fsp.readFile(this.idFile, "utf8")).trim();
+          if (saved) {
+            this.gistId = saved;
+            return;
+          }
+        } catch (err) {
+          if (err.code !== "ENOENT") {
+            throw new StorageError(`Không đọc được file gist ID: ${err.message}`);
+          }
+        }
+      }
+      const found = await this.findGist();
+      this.gistId = found || await this.createGist();
+      if (this.idFile) {
+        await fsp.mkdir(path.dirname(this.idFile), { recursive: true });
+        await fsp.writeFile(this.idFile, `${this.gistId}\n`, "utf8");
+      }
+    })();
+    try {
+      await this.creating;
+    } finally {
+      this.creating = null;
+    }
+  }
+
+  async findGist() {
+    let list;
+    try {
+      list = await this.request("/gists?per_page=100", "GET");
+    } catch (err) {
+      console.error("[keysystem] Không liệt kê được gist, sẽ tạo gist mới:", err.message);
+      return null;
+    }
+    if (!Array.isArray(list)) return null;
+    for (const gist of list) {
+      if (gist && gist.description === GIST_DESCRIPTION
+          && gist.files && gist.files[this.filename]) {
+        return gist.id;
+      }
+    }
+    return null;
+  }
+
+  async createGist() {
+    const gist = await this.request("/gists", "POST", {
+      description: GIST_DESCRIPTION,
+      public: false,
+      files: {
+        [this.filename]: { content: JSON.stringify({ keys: {} }, null, 2) },
+      },
+    });
+    if (!gist || !gist.id) {
+      throw new StorageError("GitHub không trả về gist ID khi tạo gist.");
+    }
+    console.log(`[keysystem] Đã tạo gist mới: ${gist.html_url || gist.id}`);
+    return gist.id;
+  }
+
+  async ensureReady() {
+    await this.ensureGist();
   }
 
   async fetchRaw(url) {
@@ -215,9 +294,18 @@ class GistStorage {
 let store = null;
 
 function makeStorage() {
-  if (GITHUB_TOKEN && GIST_ID) return new GistStorage(GITHUB_TOKEN, GIST_ID);
-  if (GITHUB_TOKEN && !GIST_ID) {
-    console.error("[keysystem] Có GITHUB_TOKEN nhưng thiếu GIST_ID -> dùng lưu trữ local.");
+  if (GITHUB_TOKEN) {
+    return new GistStorage(
+      GITHUB_TOKEN,
+      GIST_ID,
+      GIST_FILENAME,
+      GITHUB_API,
+      READ_CACHE_TTL,
+      path.join(DATA_DIR, "gist_id"),
+    );
+  }
+  if (GIST_ID) {
+    console.error("[keysystem] Có GIST_ID nhưng thiếu GITHUB_TOKEN -> dùng lưu trữ local.");
   }
   return new LocalStorage(LOCAL_STORE_PATH);
 }
@@ -1092,14 +1180,29 @@ function createServer() {
   });
 }
 
-function main() {
+async function main() {
   if (!ADMIN_PASSWORD) {
     console.error("[keysystem] Thiếu ADMIN_PASSWORD. Đặt biến môi trường trước khi chạy.");
     process.exit(1);
   }
+  const storage = getStore();
+  try {
+    if (typeof storage.ensureReady === "function") {
+      await storage.ensureReady();
+    }
+  } catch (err) {
+    console.error("[keysystem] Không khởi tạo được storage:", err.message);
+    process.exit(1);
+  }
+  if (storage.mode === "gist" && !GIST_ID) {
+    console.warn(
+      `[keysystem] Đang dùng gist ${storage.gistId}. Nên đặt GIST_ID trong env để cố định trên Railway.`,
+    );
+  }
+
   const server = createServer();
   server.listen(PORT, HOST, () => {
-    console.log(`[keysystem] http://${HOST}:${PORT}  storage=${getStore().mode}`);
+    console.log(`[keysystem] http://${HOST}:${PORT}  storage=${storage.mode}`);
     if (!TRUST_PROXY) {
       console.log("[keysystem] TRUST_PROXY=0: dùng socket IP. Bật TRUST_PROXY=1 khi chạy sau proxy.");
     }
@@ -1122,7 +1225,12 @@ function main() {
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("[keysystem] Lỗi khởi động:", err);
+    process.exit(1);
+  });
+}
 
 module.exports = {
   createServer,

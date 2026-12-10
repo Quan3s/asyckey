@@ -15,7 +15,8 @@ asyckey/
 │   ├── index.html       # Trang kiểm tra key (chỉ đọc, không bind account)
 │   └── admin.html       # Menu admin
 ├── tests/server.test.js # Test bằng node:test
-├── data/keys.json       # Chỉ dùng khi chưa cấu hình Gist
+├── data/keys.json       # Chỉ dùng khi không có GITHUB_TOKEN
+├── data/gist_id         # ID gist tự tạo khi GIST_ID trống
 └── README.md
 ```
 
@@ -43,38 +44,25 @@ Mặc định chưa cấu hình Gist thì key lưu vào `data/keys.json`.
 ## Cấu hình lưu key vào GitHub Gist
 
 1. Tạo Personal Access Token (classic) có scope **gist** hoặc fine-grained token có quyền Gists → Read/Write.
-2. Tạo một **secret gist** với file `keys.json`, nội dung:
-
-   ```json
-   {"keys": {}}
-   ```
-
-   Có thể tạo nhanh bằng `gh`:
-
-   ```bash
-   echo '{"keys": {}}' > keys.json
-   gh gist create --secret -d "async-key-system" keys.json
-   ```
-
-   Hoặc bằng curl:
-
-   ```bash
-   curl -X POST https://api.github.com/gists \
-     -H "Authorization: Bearer $GITHUB_TOKEN" \
-     -H "Accept: application/vnd.github+json" \
-     -d '{"description":"async-key-system","public":false,"files":{"keys.json":{"content":"{\"keys\": {}}"}}}'
-   ```
-
-3. Chạy server với biến môi trường:
+2. Chạy server với token:
 
    ```bash
    export GITHUB_TOKEN="ghp_..."
-   export GIST_ID="<id của gist>"
-   export ADMIN_PASSWORD="mat-khau-moi"
+   export ADMIN_PASSWORD="mat-khau-cua-ban"
    node server.js
    ```
 
-   Khi đã có `GITHUB_TOKEN` + `GIST_ID`, mọi key được đọc/ghi trực tiếp vào Gist (không dùng file local nữa).
+   Nếu chưa có `GIST_ID`, server sẽ:
+   - tìm gist có description `async-key-system` và file `keys.json` để dùng lại, hoặc
+   - tạo một **secret gist** mới với file `keys.json` nội dung `{"keys": {}}`.
+
+   Gist ID được lưu vào `data/gist_id` và in ra log. Có thể đặt `GIST_ID` thủ công nếu muốn cố định (nên làm khi deploy vì filesystem có thể bị xóa):
+
+   ```bash
+   export GIST_ID="<id của gist>"
+   ```
+
+   Khi đã có `GITHUB_TOKEN`, mọi key được đọc/ghi trực tiếp vào Gist (không dùng file local nữa).
 
 Mỗi lần ghi, server lưu bản backup vào `keys.json.bak` trong gist và từ chối ghi nếu gist đã bị process khác sửa. Nếu file gist bị hỏng JSON hoặc thiếu `keys`, server báo lỗi chứ không ghi đè làm mất key.
 
@@ -85,7 +73,7 @@ Mỗi lần ghi, server lưu bản backup vào `keys.json.bak` trong gist và t�
 | `PORT` | `8080` | Cổng server |
 | `ADMIN_PASSWORD` | — (bắt buộc) | Mật khẩu admin |
 | `GITHUB_TOKEN` | — | Token GitHub có quyền gist |
-| `GIST_ID` | — | ID gist chứa file key |
+| `GIST_ID` | — (tùy chọn) | ID gist chứa file key; trống thì tự tìm/tạo |
 | `GIST_FILENAME` | `keys.json` | Tên file trong gist |
 | `SESSION_TTL` | `43200` | Thời gian sống phiên admin (giây) |
 | `READ_CACHE_TTL` | `5` | Cache đọc gist (giây) để giảm rate limit |

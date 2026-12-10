@@ -420,14 +420,34 @@ function startFakeGist(initialContent) {
     content: initialContent,
     missingFile: false,
     patches: [],
+    posts: [],
+    listGists: [],
   };
   const fake = http.createServer((req, res) => {
     if (req.method === "GET") {
+      if (req.url === "/gists" || req.url.startsWith("/gists?")) {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify(state.listGists));
+        return;
+      }
       const files = state.missingFile
         ? {}
         : { "keys.json": { content: state.content } };
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ files }));
+      return;
+    }
+    if (req.method === "POST") {
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        state.posts.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          id: "newgist123",
+          html_url: "https://gist.github.com/newgist123",
+        }));
+      });
       return;
     }
     if (req.method === "PATCH") {
@@ -467,6 +487,49 @@ test("GistStorage roundtrip + backup trước khi ghi", async () => {
     assert.equal(again.keys["ASYNCTAS-AAAAAAA-BBBBBBBBB-CCCCCCC"].script, "x");
   } finally {
     await new Promise((resolve) => fake.close(resolve));
+  }
+});
+
+test("GistStorage tự tạo gist khi GIST_ID trống", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asyckey-gist-"));
+  const idFile = path.join(dir, "gist_id");
+  const { fake, state, apiBase } = await startFakeGist('{"keys": {}}');
+  try {
+    const gist = new GistStorage("token", "", "keys.json", apiBase, 0, idFile);
+    const data = await gist.load();
+    assert.deepEqual(data, { keys: {} });
+    assert.equal(state.posts.length, 1);
+    assert.equal(state.posts[0].public, false);
+    assert.equal(state.posts[0].description, "async-key-system");
+    assert.equal(fs.readFileSync(idFile, "utf8").trim(), "newgist123");
+
+    const again = new GistStorage("token", "", "keys.json", apiBase, 0, idFile);
+    await again.load();
+    assert.equal(state.posts.length, 1, "lần sau dùng lại gist ID đã lưu");
+  } finally {
+    await new Promise((resolve) => fake.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("GistStorage tìm lại gist cũ theo description", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "asyckey-gist-"));
+  const idFile = path.join(dir, "gist_id");
+  const { fake, state, apiBase } = await startFakeGist('{"keys": {}}');
+  state.listGists = [{
+    id: "existing123",
+    description: "async-key-system",
+    files: { "keys.json": {} },
+  }];
+  try {
+    const gist = new GistStorage("token", "", "keys.json", apiBase, 0, idFile);
+    await gist.load();
+    assert.equal(state.posts.length, 0);
+    assert.equal(gist.gistId, "existing123");
+    assert.equal(fs.readFileSync(idFile, "utf8").trim(), "existing123");
+  } finally {
+    await new Promise((resolve) => fake.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
