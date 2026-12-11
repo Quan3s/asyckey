@@ -9,7 +9,7 @@
     Yêu cầu: executor hỗ trợ loadstring + game:HttpGet (hoặc game:HttpPost).
 ]]
 
-local API_URL = "https://your-app.up.railway.app"
+local API_URL = "https://asyckey.onrender.com"
 
 -- ===========================================================================
 -- Services
@@ -77,12 +77,44 @@ local accountName = resolveAccountName()
 local accountId = resolveUserId()
 local hwid = resolveHwid()
 
-local existing = playerGui:FindFirstChild("AsyncKeySystem")
-if existing then
-    existing:Destroy()
+local function guiParent()
+    if type(gethui) == "function" then
+        local ok, container = pcall(gethui)
+        if ok and typeof(container) == "Instance" then
+            return container
+        end
+    end
+    local ok, core = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and core then
+        local canWrite = pcall(function()
+            local probe = Instance.new("Folder")
+            probe.Parent = core
+            probe:Destroy()
+        end)
+        if canWrite then
+            return core
+        end
+    end
+    return playerGui
 end
 
-if API_URL:sub(1, 7) ~= "https://"
+-- Dọn bản loader cũ (GUI + connection) nếu chạy lại.
+do
+    local env = type(getgenv) == "function" and getgenv() or nil
+    if env and type(env.__AsyncKeyCleanup) == "function" then
+        pcall(env.__AsyncKeyCleanup)
+    end
+    for _, root in ipairs({ playerGui, guiParent() }) do
+        local old = root:FindFirstChild("AsyncKeySystem")
+        if old then
+            old:Destroy()
+        end
+    end
+end
+
+if API_URL:sub(1, 8) ~= "https://"
     and not API_URL:match("^http://localhost")
     and not API_URL:match("^http://127%.0%.0%.1") then
     warn("[Async Key System] API_URL nên dùng HTTPS để tránh bị đánh cắp key/script.")
@@ -154,7 +186,7 @@ local function readSavedKey()
     end
     local readOk, content = pcall(readfile, KEY_FILE)
     if readOk and type(content) == "string" then
-        return content:gsub("%s+", "")
+        return (content:gsub("%s+", ""))
     end
     return ""
 end
@@ -173,11 +205,25 @@ if hwid ~= "" then
     accountQuery = accountQuery .. "&hwid=" .. urlEncode(hwid)
 end
 
+local function getHttpFn(name)
+    local ok, fn = pcall(function()
+        return game[name]
+    end)
+    if ok and type(fn) == "function" then
+        return fn
+    end
+    return nil
+end
+
+local hasHttpPost = getHttpFn("HttpPost") ~= nil
+local hasHttpGet = getHttpFn("HttpGet") ~= nil
+
 local function httpPost(path, payload)
-    if type(game.HttpPost) ~= "function" then
+    local fn = getHttpFn("HttpPost")
+    if not fn then
         return nil
     end
-    local ok, body = pcall(game.HttpPost, game, API_URL .. path, HttpService:JSONEncode(payload), "application/json")
+    local ok, body = pcall(fn, game, API_URL .. path, HttpService:JSONEncode(payload), "application/json")
     if ok and type(body) == "string" and body ~= "" then
         return body
     end
@@ -185,13 +231,40 @@ local function httpPost(path, payload)
 end
 
 local function httpGet(path, query)
+    local fn = getHttpFn("HttpGet")
+    if not fn then
+        return nil
+    end
     local url = API_URL .. path
     if query and query ~= "" then
         url = url .. "?" .. query
     end
-    local ok, body = pcall(game.HttpGet, game, url)
-    if ok and type(body) == "string" then
+    local ok, body = pcall(fn, game, url)
+    if ok and type(body) == "string" and body ~= "" then
         return body
+    end
+    return nil
+end
+
+-- Gọi POST (có retry cho server free "ngủ"). Chỉ dùng GET (key nằm trên URL)
+-- khi executor hoàn toàn không có HttpPost.
+local function request(path, payload, getQuery, attempts, onRetry)
+    for attempt = 1, attempts do
+        local body
+        if hasHttpPost then
+            body = httpPost(path, payload)
+        elseif hasHttpGet then
+            body = httpGet(path, getQuery)
+        end
+        if body then
+            return body
+        end
+        if attempt < attempts then
+            if onRetry then
+                onRetry(attempt)
+            end
+            task.wait(3)
+        end
     end
     return nil
 end
@@ -209,12 +282,10 @@ local function decodeJson(body)
     return nil
 end
 
-local function validateKey(key)
+local function validateKey(key, onRetry)
     local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
-    local data = decodeJson(httpPost("/api/validate", payload))
-    if not data or data.valid == nil then
-        data = decodeJson(httpGet("/api/validate", "key=" .. urlEncode(key) .. "&" .. accountQuery))
-    end
+    local getQuery = "key=" .. urlEncode(key) .. "&" .. accountQuery
+    local data = decodeJson(request("/api/validate", payload, getQuery, 3, onRetry))
     if not data then
         return nil, "Không kết nối được server keysystem."
     end
@@ -224,11 +295,17 @@ local function validateKey(key)
     return data
 end
 
-local function fetchScript(key)
+local function fetchScript(key, onRetry)
     local payload = { key = key, account = accountName, user_id = accountId, hwid = hwid }
-    local body = httpPost("/api/script", payload)
-    if not body or body:sub(1, 1) == "{" then
-        body = httpGet("/api/script", "key=" .. urlEncode(key) .. "&" .. accountQuery)
+    local getQuery = "key=" .. urlEncode(key) .. "&" .. accountQuery
+    local body = request("/api/script", payload, getQuery, 3, onRetry)
+    if type(body) ~= "string" then
+        return nil
+    end
+    -- Server trả lỗi dạng JSON thay vì Lua -> không đưa vào loadstring.
+    if body:match("^%s*{") then
+        local data = decodeJson(body)
+        return nil, (data and (data.message or data.error)) or "Server trả về dữ liệu không hợp lệ."
     end
     return body
 end
@@ -250,7 +327,7 @@ local gui = new("ScreenGui", {
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     DisplayOrder = 999,
     IgnoreGuiInset = true,
-}, playerGui)
+}, guiParent())
 
 new("Frame", {
     Size = UDim2.fromScale(1, 1),
@@ -263,7 +340,7 @@ local panel = new("Frame", {
     AnchorPoint = Vector2.new(0.5, 0.5),
     Position = UDim2.fromScale(0.5, 0.5),
     Size = UDim2.fromOffset(panelWidth * 0.94, panelHeight * 0.94),
-    BackgroundColor3 = C.panel,
+    BackgroundColor3 = Color3.fromRGB(255, 255, 255),
     BorderSizePixel = 0,
     ClipsDescendants = true,
 }, gui)
@@ -285,7 +362,7 @@ TweenService:Create(
 
 local accentBar = new("Frame", {
     Size = UDim2.new(1, 0, 0, 3),
-    BackgroundColor3 = C.accent,
+    BackgroundColor3 = Color3.fromRGB(255, 255, 255),
     BorderSizePixel = 0,
 }, panel)
 new("UIGradient", {
@@ -302,7 +379,7 @@ local header = new("Frame", {
 
 local logo = new("Frame", {
     Size = UDim2.fromOffset(38, 38),
-    BackgroundColor3 = C.accent,
+    BackgroundColor3 = Color3.fromRGB(255, 255, 255),
     BorderSizePixel = 0,
 }, header)
 corner(logo, 11)
@@ -492,14 +569,29 @@ local function closeGui()
     gui:Destroy()
 end
 
+do
+    local env = type(getgenv) == "function" and getgenv() or nil
+    if env then
+        env.__AsyncKeyCleanup = function()
+            closeGui()
+        end
+    end
+end
+
 local busy = false
+
+local function setBusy(state)
+    busy = state
+    verifyBtn.Text = state and "ĐANG XÁC MINH..." or "XÁC MINH KEY"
+    verifyBtn.AutoButtonColor = not state
+end
 
 local function verify()
     if busy or closed then
         return
     end
 
-    local key = keyBox.Text:gsub("%s+", ""):upper()
+    local key = (keyBox.Text:gsub("%s+", "")):upper()
     if key == "" then
         setStatus("Vui lòng nhập key.", C.red)
         return
@@ -508,58 +600,69 @@ local function verify()
         setStatus("Executor này không hỗ trợ loadstring.", C.red)
         return
     end
+    if not hasHttpPost and not hasHttpGet then
+        setStatus("Executor này không hỗ trợ HttpGet/HttpPost.", C.red)
+        return
+    end
 
-    busy = true
-    verifyBtn.Text = "ĐANG XÁC MINH..."
-    verifyBtn.AutoButtonColor = false
+    setBusy(true)
     setStatus("Đang kiểm tra key...", C.muted)
 
-    task.spawn(function()
-        local data, err = validateKey(key)
+    local function onRetry()
+        if not closed then
+            setStatus("Server đang khởi động, chờ chút...", C.amber)
+        end
+    end
 
+    task.spawn(function()
+        local data, err = validateKey(key, onRetry)
         if closed then
             return
         end
-        busy = false
-        verifyBtn.Text = "XÁC MINH KEY"
-        verifyBtn.AutoButtonColor = true
-
         if not data then
+            setBusy(false)
             setStatus(err or "Lỗi kết nối.", C.red)
             return
         end
         if not data.valid then
+            setBusy(false)
             setStatus(data.message or "Key không hợp lệ.", C.red)
             return
         end
 
+        -- busy giữ nguyên đến khi script chạy xong/hủy, tránh bấm 2 lần.
         setStatus("Key hợp lệ! Đang tải script...", C.green)
-        saveKey(key)
         task.wait(0.35)
         if closed then
             return
         end
 
-        local scriptText = fetchScript(key)
+        local scriptText, fetchErr = fetchScript(key, onRetry)
         if closed then
             return
         end
         if type(scriptText) ~= "string" or scriptText == "" then
-            setStatus("Không tải được script từ server.", C.red)
+            setBusy(false)
+            setStatus(fetchErr or "Không tải được script từ server.", C.red)
             return
         end
         if scriptText:match("^error%(") then
+            setBusy(false)
             setStatus("Key không còn hợp lệ. Thử lại.", C.red)
             return
         end
 
-        closeGui()
-
         local chunk, compileErr = loadstring(scriptText)
         if not chunk then
+            setBusy(false)
+            setStatus("Script lỗi compile: " .. tostring(compileErr), C.red)
             warn("[Async Key System] Lỗi compile script: " .. tostring(compileErr))
             return
         end
+
+        saveKey(key)
+        closeGui()
+
         local runOk, runErr = pcall(chunk)
         if not runOk then
             warn("[Async Key System] Script lỗi: " .. tostring(runErr))
